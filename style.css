@@ -695,6 +695,40 @@ h2 {
 .toast.toast-success { background: #16A34A; }
 .toast.toast-error   { background: var(--red); }
 
+/* ── Exam sim ──────────────────────────────────────────────── */
+.mode-opts {
+  margin-top: .75rem;
+  padding-left: 1.6rem;
+  display: flex;
+  flex-direction: column;
+  gap: .5rem;
+}
+.mode-hint { font-size: .82rem; color: var(--text-muted); margin: .5rem 0 0; }
+.mode-opts .mode-hint { margin-top: 0; }
+
+.gate-banner {
+  margin: 1rem 0;
+  padding: .75rem 1rem;
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--primary-lt);
+  color: var(--text);
+  font-size: .9rem;
+  font-weight: 600;
+  text-align: center;
+}
+.gate-banner.ready {
+  border-color: var(--green-brd);
+  background: var(--green-bg);
+  color: var(--green);
+}
+#progress-gate .gate-banner { margin-top: 0; }
+
+.exam-sim-subhead { font-size: .9rem; margin: 1rem 0 .5rem; }
+.mock-pct { font-size: .85rem; font-weight: 700; }
+.mock-pct.pass { color: var(--green); }
+.mock-pct.fail { color: var(--red); }
+
 /* ── Util ──────────────────────────────────────────────────── */
 .hidden { display: none !important; }
 
