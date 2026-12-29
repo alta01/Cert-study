@@ -88,6 +88,10 @@
             <input type="radio" name="quiz-mode" value="drill" />
             Drill — spaced repetition, misses come back sooner
           </label>
+          <label>
+            <input type="radio" name="quiz-mode" value="junior" />
+            Junior on call — reverse-teach Derek before he breaks prod
+          </label>
         </div>
         <div id="mock-opts" class="mode-opts hidden">
           <label class="timer-input-row">
@@ -107,6 +111,13 @@
             <input id="drill-count" type="number" min="5" max="200" value="20" class="inline-num" />
           </label>
           <p class="mode-hint" id="drill-hint"></p>
+        </div>
+        <div id="junior-opts" class="mode-opts hidden">
+          <label class="timer-input-row">
+            Questions:
+            <input id="junior-count" type="number" min="5" max="200" value="20" class="inline-num" />
+          </label>
+          <p class="mode-hint" id="junior-hint"></p>
         </div>
         <p class="mode-hint" id="gate-hint"></p>
       </section>
@@ -195,6 +206,7 @@
     </div>
 
     <div class="card quiz-card">
+      <div id="junior-panel" class="junior-panel hidden"></div>
       <div class="q-meta">
         <span id="q-badge" class="badge"></span>
         <span id="q-topic" class="q-topic"></span>
@@ -270,6 +282,7 @@
       <div id="progress-gate"></div>
       <div id="progress-mocks"></div>
       <div id="progress-drill"></div>
+      <div id="progress-junior"></div>
     </div>
 
     <div id="progress-empty" class="card empty-state hidden">
