@@ -63,6 +63,7 @@ function saveSession() {
     idx:            App.idx,
     answers:        App.answers,
     settings:       App.settings,
+    junior:         App.junior || null,
     timerRemaining: App.settings.timedMode ? Timer.getRemaining() : null,
     savedAt:        Date.now(),
   };
@@ -280,6 +281,277 @@ function gateText(code) {
   return `Booking gate: ${gate.qualifying}/2 — last full mock${gate.lastTwo.length > 1 ? 's' : ''}: ${recent}. Two in a row at 85%+ to book.`;
 }
 
+// ── Junior on call: reverse-teach Derek ────────────────────────
+// Lucas plays the senior; Derek is the severely incompetent, supremely
+// confident junior who is always one click from prod. Questions are drawn
+// exactly like Drill (same Leitner SRS, same boxes). A correct answer keeps
+// the environment calm. A wrong answer means Derek broke something: an
+// incident opens at SEV3, the correct answer is shown as the correction
+// Lucas should have given him, and the next question is the fix-it. A wrong
+// fix-it escalates severity (SEV3, then SEV2, then SEV1 with the pager
+// going off); a correct fix-it closes the incident. Derek dialogue is
+// flavor text only. Bank questions and options render as-is.
+const JUNIOR_PREFIX = 'cs_junior_';
+const DEREK_COMPETENCE_START = 12;
+const DEREK_COMPETENCE_CAP   = 38;   // well below competent, permanently
+const DEREK_COMPETENCE_FLOOR = 3;
+
+const DEREK_LINES = {
+  pre: [
+    'Derek: "Quick sanity check before I push this to prod. It worked on my laptop, so really this is a formality."',
+    'Derek: "I already wrote the change. I just need you to say the magic words so it is technically reviewed. You are welcome."',
+    'Derek: "This is a tiny one. Barely worth a ticket. I have the deploy button open and honestly I am doing you a favor by asking."',
+    'Derek: "I tested it in my head and it passed with flying colors. Confirming with you for the audit trail."',
+    'Derek: "Before I apply this everywhere at once, does this look right? It looks right to me. It looks great to me."',
+    'Derek: "I found a forum post from 2014 that says this is fine. A stranger on the internet agrees with me, so."',
+    'Derek: "The change window said Friday afternoon. That is basically a suggestion, and I am basically a genius."',
+    'Derek: "I am about to be very efficient. Try to keep up."',
+    'Derek: "No rollback plan, but I do have confidence, which has never once been the problem."',
+    'Derek: "I skipped staging because staging is slow and prod has the real data. Work smarter, as they say."',
+    'Derek: "One click and this is live for everyone. Anything I should know, or shall I accept the applause now?"',
+    'Derek: "I named the script final_v2_REAL. That is how you know it is production grade."',
+  ],
+  fixit: [
+    'Derek: "Okay. Hypothetically. If a lesser engineer had broken this, how would we un-break it?"',
+    'Derek: "I am looking at the graphs and they are all red. Bold choice by the graphs."',
+    'Derek: "I can fix this. I just need you to tell me how, exactly, step by step, so I can execute it flawlessly."',
+    'Derek: "The bridge call has 40 people on it. Please make me look calm. Calmer. I have a reputation."',
+    'Derek: "I have not touched anything since it broke. Except the one thing. And the other thing. Which were both fine ideas."',
+    'Derek: "Good news: I know what I did. Bad news: I also know it was technically your call."',
+    'Derek: "Tell me the fix and I will type it exactly. Then we can discuss whose fault the first part was. Yours, probably."',
+    'Derek: "I brought snacks to the incident bridge. Leadership. Now what?"',
+  ],
+  correct: [
+    'Derek: "See? Smooth. Another flawless Derek deployment. I will mention your small contribution in the recap."',
+    'Derek: "All green. I had it handled the whole time. The supervision was decorative."',
+    'Derek: "Deployed, nothing exploded. I am putting this at the top of my self-review. Exceeds expectations, probably."',
+    'Derek: "That went exactly as I planned. The plan I am claiming retroactively, but still."',
+    'Derek: "Prod is fine. Derek remains undefeated. The asterisk is so small you can barely see it."',
+    'Derek: "I followed the runbook. Every step. Some people lead, some people follow runbooks. I do both."',
+    'Derek: "Okay, that was the right call. Which I knew. I was testing whether you knew."',
+    'Derek: "Change applied, no alarms. I will now accept questions from the press."',
+    'Derek: "Huh. Your way worked. Imagine how well my way would have worked."',
+    'Derek: "Another save by Derek. With an assist. A small one. Barely worth mentioning, so I will not."',
+  ],
+  wrong: [
+    'Derek: "So. Small update. It is down. I would like to remind everyone that you approved this."',
+    'Derek: "In my defense, the button was right there and nobody labeled it. That is a process failure."',
+    'Derek: "I did exactly what we said. If the outcome is bad, the instructions were bad. I do not make the rules."',
+    'Derek: "The monitoring just lit up like a Christmas tree. Whoever set those thresholds is very dramatic."',
+    'Derek: "I may have applied it to prod. And also to the other prod. Efficiency is not a crime."',
+    'Derek: "Good news: we have backups. I assume. If not, that is really a team failure."',
+    'Derek: "It worked for about nine seconds. I am counting that as a successful deployment with a short lifespan."',
+    'Derek: "Before anyone gets mad, I would like to point out that I asked first. This is shared custody of the outage."',
+  ],
+  resolved: [
+    'Derek: "Fixed. By me. The typing was mine and typing is where the magic happens."',
+    'Derek: "Green again. I have decided to forgive the system for failing me."',
+    'Derek: "Incident closed. Postmortem title: Derek saves the day he may or may not have ruined."',
+    'Derek: "Restored. I only panicked for most of it, and panicking is just caring loudly."',
+    'Derek: "We are back. I am adding this to my list of heroic recoveries. The list is getting long."',
+    'Derek: "Fixed it. Your words, my keyboard, our triumph. Mostly mine, statistically."',
+    'Derek: "All clear. I will be over here, not deploying anything, as a gift to the team."',
+    'Derek: "Resolved. I even updated the ticket before closing it. Some of us are professionals."',
+  ],
+  escalate: [
+    'Derek: "That made it worse. Your fix, for the record. I just typed it beautifully."',
+    'Derek: "Update: the fix needs a fix. I am as shocked as anyone, which is to say not at all."',
+    'Derek: "The graphs found a new color. It is also red, but angrier. The graphs are being emotional."',
+    'Derek: "More alarms. At some point this becomes a monitoring problem, not a Derek problem."',
+    'Derek: "I touched the thing you said not to touch. In fairness, you said it like a suggestion."',
+    'Derek: "Scope update: it is not just the one service anymore. I prefer to think of it as reach."',
+  ],
+  sev1: [
+    'Pager: SEV1 declared. Leadership has joined the bridge. Someone just asked who Derek is, and Derek answered at length.',
+    'Pager: SEV1. The status page is up, the boss is awake, and your name is in the incident title. Derek is taking notes for his memoir.',
+    'Pager: SEV1 declared. A VP is asking for an ETA in the chat. Derek replied with a thumbs up emoji.',
+    'Pager: SEV1. Customers are posting about it. Derek has gone very quiet, which everyone agrees is his best contribution so far.',
+    'Pager: SEV1 declared. The bridge has a scribe now. Derek keeps saying "for the record" before things that should not be on the record.',
+    'Pager: SEV1. Your boss just texted "call me" with no punctuation. Derek says this is probably about his promotion.',
+  ],
+  incident: [
+    'Derek pushed the {domain} change straight to prod on a Friday, then went to get coffee like a man with no enemies. The dashboards noticed before he did.',
+    'Derek "tidied up" the {domain} config and deleted the part that was quietly load-bearing. He called it decluttering.',
+    'Derek applied the {domain} fix to every environment at once, including the one customers use. He called it consistency.',
+    'Derek skipped the backup before the {domain} change because, quote, "backups are for pessimists."',
+    'Derek opened the {domain} settings, saw a warning dialog, and clicked through it at record speed. He did not read it. Reading is for people who doubt themselves.',
+    'Derek renewed the cert for {domain} and pointed it at the wrong thing, then announced the renewal was complete. Browsers have opinions now.',
+    'Derek changed the DNS record for {domain} and set the TTL to something he will regret at leisure. He is very proud of the new record.',
+    'Derek widened the firewall rule for {domain} to "any" so he could, quote, "rule out networking." Networking has been ruled in.',
+    'Derek ran the {domain} script against prod because the connection string looked similar enough. Similar enough is his whole methodology.',
+    'Derek disabled the {domain} alert "temporarily" because it was, quote, "being negative," then shipped the change that needed it.',
+  ],
+};
+
+function juniorKey(code) { return JUNIOR_PREFIX + (code || 'unknown'); }
+
+function defaultJuniorStats() {
+  return {
+    incidentsCaused: 0, incidentsResolved: 0, longestCalmStreak: 0,
+    competence: DEREK_COMPETENCE_START, daysSinceOutage: 0,
+    answers: 0, correct: 0,
+  };
+}
+
+function loadJuniorStats(code) {
+  try {
+    const raw = localStorage.getItem(juniorKey(code));
+    const obj = raw ? JSON.parse(raw) : {};
+    return Object.assign(defaultJuniorStats(),
+      (obj && typeof obj === 'object' && !Array.isArray(obj)) ? obj : {});
+  } catch { return defaultJuniorStats(); }
+}
+
+function saveJuniorStats(code, stats) {
+  try { localStorage.setItem(juniorKey(code), JSON.stringify(stats)); }
+  catch { /* storage full */ }
+}
+
+function newJuniorSession(stats) {
+  return {
+    calmStreak: 0, longestCalm: 0,
+    daysSinceOutage: (stats && stats.daysSinceOutage) || 0,
+    incidentsCaused: 0, incidentsResolved: 0,
+    incident: null,               // { severity: 3|2|1, domain, domainName, openedBy }
+    lastLines: {},                // pool name -> last index, avoids immediate repeats
+    currentLineFor: null, currentLine: '',
+  };
+}
+
+// Random line from a pool, never the same one twice in a row.
+function pickDerekLine(state, kind) {
+  const pool = DEREK_LINES[kind] || [];
+  if (!pool.length) return '';
+  let idx = Math.floor(Math.random() * pool.length);
+  if (pool.length > 1 && state && state.lastLines[kind] === idx) {
+    idx = (idx + 1 + Math.floor(Math.random() * (pool.length - 1))) % pool.length;
+  }
+  if (state) state.lastLines[kind] = idx;
+  return pool[idx];
+}
+
+function juniorIncidentNarrative(state, q) {
+  const domain = q.domainName || ('Domain ' + q.domain);
+  return pickDerekLine(state, 'incident').replace('{domain}', domain);
+}
+
+// Pure state transition for one answered question. Mutates session + stats,
+// returns an event describing what Derek just did. SRS updates happen in
+// submitAnswer via updateSrs, same as every other mode.
+function juniorApplyAnswer(state, stats, q, isCorrect) {
+  stats.answers++;
+  const event = { type: '', severity: null, line: '', narrative: '', pager: '' };
+
+  if (isCorrect) {
+    stats.correct++;
+    state.calmStreak++;
+    state.longestCalm = Math.max(state.longestCalm, state.calmStreak);
+    stats.longestCalmStreak = Math.max(stats.longestCalmStreak, state.calmStreak);
+    stats.competence = Math.min(DEREK_COMPETENCE_CAP, stats.competence + 0.3);
+    if (state.incident) {
+      event.type = 'resolved';
+      event.severity = state.incident.severity;
+      event.line = pickDerekLine(state, 'resolved');
+      state.incident = null;
+      state.incidentsResolved++;
+      stats.incidentsResolved++;
+      state.daysSinceOutage = 0;   // the outage just happened; the counter restarts
+    } else {
+      event.type = 'correct';
+      event.line = pickDerekLine(state, 'correct');
+      state.daysSinceOutage++;
+    }
+  } else {
+    state.calmStreak = 0;
+    state.daysSinceOutage = 0;
+    stats.competence = Math.max(DEREK_COMPETENCE_FLOOR, stats.competence - 0.8);
+    if (state.incident) {
+      state.incident.severity = Math.max(1, state.incident.severity - 1);
+      event.type = 'escalated';
+      event.severity = state.incident.severity;
+      event.line = pickDerekLine(state, 'escalate');
+      if (event.severity === 1) event.pager = pickDerekLine(state, 'sev1');
+    } else {
+      state.incident = {
+        severity: 3, domain: q.domain,
+        domainName: q.domainName || ('Domain ' + q.domain), openedBy: q.id,
+      };
+      state.incidentsCaused++;
+      stats.incidentsCaused++;
+      event.type = 'opened';
+      event.severity = 3;
+      event.line = pickDerekLine(state, 'wrong');
+    }
+    event.narrative = juniorIncidentNarrative(state, q);
+  }
+
+  stats.daysSinceOutage = state.daysSinceOutage;
+  return event;
+}
+
+// The next question after a miss is the fix-it. Prefer a remaining pool
+// question from the same domain (swap it into the next slot); if the pool
+// has none left, draw one more from the bank in SRS order and splice it in,
+// extending the session by one. Returns false only if the bank is exhausted.
+function ensureJuniorFixIt(q) {
+  const nextIdx = App.idx + 1;
+  for (let i = nextIdx; i < App.pool.length; i++) {
+    if (App.pool[i].domain === q.domain) {
+      const t = App.pool[nextIdx]; App.pool[nextIdx] = App.pool[i]; App.pool[i] = t;
+      return true;
+    }
+  }
+  if (nextIdx < App.pool.length) return true;   // next pool question is the fix-it
+  const inPool = new Set(App.pool.map(p => p.id));
+  const candidates = buildDrillPool(App.current, App.current.questions.length)
+    .filter(c => !inPool.has(c.id) && !App.answers[c.id]);
+  const pick = candidates.find(c => c.domain === q.domain) || candidates[0];
+  if (!pick) return false;
+  App.pool.splice(nextIdx, 0, applyScramble([pick], App.scrambleSeed)[0]);
+  return true;
+}
+
+function juniorStatsText(stats) {
+  return `Derek so far: ${stats.incidentsCaused} incident${stats.incidentsCaused === 1 ? '' : 's'} caused, ` +
+    `${stats.incidentsResolved} resolved, longest calm streak ${stats.longestCalmStreak}, ` +
+    `competence ${Math.round(stats.competence)}% (capped, for everyone's safety).`;
+}
+
+// Status bar + Derek dialogue above the question. The pre-question line is
+// chosen once per question so re-renders do not reshuffle it.
+function renderJuniorPanel(keepLine) {
+  const panel = document.getElementById('junior-panel');
+  if (!panel) return;
+  if (!App.settings || App.settings.mode !== 'junior' || !App.junior) {
+    panel.classList.add('hidden');
+    return;
+  }
+  const state = App.junior;
+  const q = App.pool[App.idx];
+  const stats = loadJuniorStats(App.current && App.current.exam && App.current.exam.code);
+  if (q && !keepLine && state.currentLineFor !== q.id) {
+    state.currentLineFor = q.id;
+    state.currentLine = pickDerekLine(state, state.incident ? 'fixit' : 'pre');
+  }
+  const incidentHtml = state.incident
+    ? `<span class="junior-chip junior-sev${state.incident.severity}">SEV${state.incident.severity} incident open: fix it with this one</span>`
+    : '<span class="junior-chip junior-calm">No open incident</span>';
+  panel.innerHTML =
+    `<div class="junior-status">
+       <span class="junior-chip">Days since last outage: <strong>${state.daysSinceOutage}</strong></span>
+       <span class="junior-chip">Calm streak: <strong>${state.calmStreak}</strong></span>
+       <span class="junior-chip">Incidents: <strong>${state.incidentsResolved}/${state.incidentsCaused}</strong> resolved</span>
+       ${incidentHtml}
+     </div>
+     <div class="junior-competence">
+       <span>Derek competence</span>
+       <div class="junior-meter"><div class="junior-meter-fill" style="width:${Math.round(stats.competence)}%"></div></div>
+       <span>${Math.round(stats.competence)}%</span>
+     </div>
+     <p class="junior-line">${esc(state.currentLine)}</p>`;
+  panel.classList.remove('hidden');
+}
+
 // ── Toast ──────────────────────────────────────────────────────
 function showToast(message, type, duration) {
   type     = type     || 'info';
@@ -303,6 +575,7 @@ const App = {
   idx:      0,
   answers:  {},
   settings: {},
+  junior:   null,
 };
 
 // ── Boot ───────────────────────────────────────────────────────
@@ -492,6 +765,9 @@ window.openSetup = function(examIdx) {
 // ── Resume saved session ───────────────────────────────────────
 function startQuizFromSession(session) {
   App.settings = Object.assign({}, session.settings);
+  App.junior   = App.settings.mode === 'junior'
+    ? (session.junior || newJuniorSession(loadJuniorStats(App.current.exam.code)))
+    : null;
   App.answers  = Object.assign({}, session.answers);
   App.idx      = session.idx;
 
@@ -550,6 +826,10 @@ function renderSetup() {
   document.getElementById('drill-hint').textContent =
     `${stats.due} due now · ${stats.unseen} unseen · ${stats.tracked} tracked. Misses drop to box 1 and lead the next drill.`;
   document.getElementById('gate-hint').textContent = gateText(exam.exam.code);
+  document.getElementById('junior-hint').textContent =
+    'Derek, your severely incompetent junior, is about to push to prod. Answer right and he does it your way. ' +
+    'Answer wrong and something breaks: you get the incident, the correction, and a fix-it question to close it out. ' +
+    juniorStatsText(loadJuniorStats(exam.exam.code));
   document.querySelectorAll('input[name="quiz-mode"]').forEach(r => { r.onchange = renderModeOpts; });
   renderModeOpts();
   document.getElementById('opt-randomize').checked     = false;
@@ -565,8 +845,12 @@ function renderModeOpts() {
   const mode = (document.querySelector('input[name="quiz-mode"]:checked') || {}).value || 'practice';
   document.getElementById('mock-opts').classList.toggle('hidden', mode !== 'mock');
   document.getElementById('drill-opts').classList.toggle('hidden', mode !== 'drill');
+  document.getElementById('junior-opts').classList.toggle('hidden', mode !== 'junior');
   document.getElementById('btn-start').textContent =
-    mode === 'mock' ? 'Start mock exam →' : mode === 'drill' ? 'Start drill →' : 'Start Quiz →';
+    mode === 'mock' ? 'Start mock exam →'
+    : mode === 'drill' ? 'Start drill →'
+    : mode === 'junior' ? 'Start shift with Derek →'
+    : 'Start Quiz →';
 }
 
 function gatherSettings() {
@@ -576,6 +860,7 @@ function gatherSettings() {
     mockCount:    parseInt(document.getElementById('mock-count').value) || 50,
     mockMinutes:  parseInt(document.getElementById('mock-minutes').value) || 120,
     drillCount:   parseInt(document.getElementById('drill-count').value) || 20,
+    juniorCount:  parseInt(document.getElementById('junior-count').value) || 20,
     domains:      Array.from(document.querySelectorAll('.domain-cb:checked')).map(cb => parseInt(cb.value)),
     countMode:    (document.querySelector('input[name="q-count"]:checked') || {}).value || 'all',
     customCount:  parseInt(document.getElementById('custom-count').value) || 20,
@@ -596,6 +881,12 @@ function gatherSettings() {
   } else if (mode === 'drill') {
     settings.domains   = (App.current.exam.domains || []).map(d => d.number);
     settings.timedMode = false;
+  } else if (mode === 'junior') {
+    // Same SRS draw as Drill, untimed, and the correction always shows:
+    // telling Derek what he should have done is the whole game.
+    settings.domains     = (App.current.exam.domains || []).map(d => d.number);
+    settings.timedMode   = false;
+    settings.showExplain = true;
   }
   return settings;
 }
@@ -613,6 +904,8 @@ function startQuiz(retryPool) {
     pool = buildMockPool(App.current, App.settings.mockCount);
   } else if (App.settings.mode === 'drill') {
     pool = buildDrillPool(App.current, App.settings.drillCount);
+  } else if (App.settings.mode === 'junior') {
+    pool = buildDrillPool(App.current, App.settings.juniorCount);
   } else {
     pool = App.current.questions.filter(q => App.settings.domains.includes(q.domain));
     if (App.settings.randomize) pool = shuffle(pool.slice());
@@ -623,6 +916,9 @@ function startQuiz(retryPool) {
 
   App.scrambleSeed = App.settings.scrambleAnswers ? newScrambleSeed() : null;
   App.pool = applyScramble(pool, App.scrambleSeed);
+  App.junior = App.settings.mode === 'junior'
+    ? newJuniorSession(loadJuniorStats(App.current.exam.code))
+    : null;
 
   if (App.settings.timedMode) {
     document.getElementById('timer-display').classList.remove('hidden');
@@ -662,6 +958,7 @@ function renderQuestion() {
   document.getElementById('q-badge').textContent      = 'Domain ' + q.domain;
   document.getElementById('q-topic').textContent      = q.topic || '';
   document.getElementById('q-text').innerHTML         = esc(q.question).replace(/\n/g, '<br>');
+  renderJuniorPanel();
 
   var optWrap = document.getElementById('q-options');
   optWrap.innerHTML = Object.entries(q.options).map(([k, v]) =>
@@ -713,6 +1010,15 @@ function submitAnswer() {
     return;
   }
 
+  var juniorEvent = null;
+  if (App.settings.mode === 'junior' && App.junior) {
+    var jStats = loadJuniorStats(App.current.exam.code);
+    juniorEvent = juniorApplyAnswer(App.junior, jStats, q, isCorrect);
+    saveJuniorStats(App.current.exam.code, jStats);
+    if (!isCorrect) ensureJuniorFixIt(q);   // next question becomes the fix-it
+    renderJuniorPanel(true);
+  }
+
   document.querySelectorAll('input[name="q-ans"]').forEach(r => {
     r.disabled = true;
     r.closest('.opt-label').classList.add('locked');
@@ -725,17 +1031,46 @@ function submitAnswer() {
 
   document.getElementById('btn-submit').classList.add('hidden');
   if (App.settings.showExplain) showExplanation(q, sel, isCorrect);
+  if (juniorEvent) decorateJuniorExplanation(q, isCorrect, juniorEvent);
   if (App.settings.saveProgress) saveSession();
 
   var next   = document.getElementById('btn-next');
   var isLast = App.idx === App.pool.length - 1;
-  next.textContent = isLast ? 'See results →' : 'Next →';
+  next.textContent = isLast ? 'See results →'
+    : (App.junior && App.junior.incident) ? 'Fix it with Derek →'
+    : 'Next →';
   next.classList.remove('hidden');
   next.onclick = isLast ? showResults : function() {
     App.idx++;
     if (App.settings.saveProgress) saveSession();
     renderQuestion();
   };
+}
+
+// Derek reaction + incident card layered over the normal explanation. The
+// correct answer is framed as the correction Lucas gives him.
+function decorateJuniorExplanation(q, isCorrect, event) {
+  var banner = document.getElementById('exp-banner');
+  var body   = document.getElementById('exp-body');
+  banner.className   = isCorrect ? 'correct' : 'incorrect';
+  banner.textContent = (isCorrect ? '✓ ' : '✗ ') + event.line;
+
+  var card = '';
+  if (event.type === 'opened' || event.type === 'escalated') {
+    card = `<div class="junior-incident sev${event.severity}">
+      <strong>SEV${event.severity} incident ${event.type === 'opened' ? 'opened' : 'escalated'}</strong>
+      <p>${esc(event.narrative)}</p>
+      ${event.pager ? '<p class="junior-pager">' + esc(event.pager) + '</p>' : ''}
+      <p><strong>What you should have told him:</strong> ${esc(q.answer)}. ${esc(q.options[q.answer])}</p>
+      <p>Next question is the fix. Get it right to close this incident; get it wrong and it escalates.</p>
+    </div>`;
+  } else if (event.type === 'resolved') {
+    card = `<div class="junior-incident resolved">
+      <strong>Incident resolved</strong>
+      <p>Derek applied the fix exactly as told. The days-since-outage counter restarts at zero, because of course it does.</p>
+    </div>`;
+  }
+  if (card) body.innerHTML = card + body.innerHTML;
 }
 
 function showExplanation(q, selected, isCorrect) {
@@ -817,6 +1152,13 @@ function showResults() {
       mode: App.settings.mode || 'practice',
       questionCount: total,
       fullMock: App.settings.mode === 'mock' && total >= FULL_MOCK_MIN_QUESTIONS,
+      junior: App.settings.mode === 'junior' && App.junior ? {
+        incidentsCaused: App.junior.incidentsCaused,
+        incidentsResolved: App.junior.incidentsResolved,
+        longestCalm: App.junior.longestCalm,
+        daysSinceOutage: App.junior.daysSinceOutage,
+        incidentOpen: !!App.junior.incident,
+      } : null,
     },
     completedAt: new Date().toISOString(),
   });
@@ -824,12 +1166,21 @@ function showResults() {
   document.getElementById('results-title').textContent =
     App.settings.mode === 'mock' ? 'Mock exam results'
     : App.settings.mode === 'drill' ? 'Drill results'
+    : App.settings.mode === 'junior' ? 'Junior on call results'
     : 'Results';
 
   // Booking gate, evaluated after this attempt is recorded so a second
   // consecutive 85%+ full mock flips it immediately.
   var gateBanner = document.getElementById('gate-banner');
-  if (App.settings.mode === 'mock') {
+  if (App.settings.mode === 'junior' && App.junior) {
+    var j = App.junior;
+    gateBanner.textContent =
+      `Derek report: ${j.incidentsCaused} incident${j.incidentsCaused === 1 ? '' : 's'} caused, ` +
+      `${j.incidentsResolved} resolved, longest calm streak ${j.longestCalm}, ` +
+      `${j.daysSinceOutage} day${j.daysSinceOutage === 1 ? '' : 's'} since last outage` +
+      (j.incident ? `, and a SEV${j.incident.severity} still open. He is your problem again tomorrow.` : '. Environment survived the shift.');
+    gateBanner.className = 'gate-banner' + (!j.incident && j.incidentsCaused === j.incidentsResolved ? ' ready' : '');
+  } else if (App.settings.mode === 'mock') {
     var gate = bookingGate(App.current.exam.code);
     gateBanner.textContent = gateText(App.current.exam.code);
     gateBanner.className = 'gate-banner' + (gate.ready ? ' ready' : '');
@@ -959,6 +1310,13 @@ function renderProgressExamSim(code) {
 
   var exam  = App.exams.find(e => e.exam.code === code);
   var stats = srsStats(code, exam ? exam.questions : []);
+  var juniorEl = document.getElementById('progress-junior');
+  if (juniorEl) {
+    juniorEl.innerHTML =
+      '<h3 class="exam-sim-subhead">Junior on call</h3>' +
+      `<p class="progress-hint">${esc(juniorStatsText(loadJuniorStats(code)))} ` +
+      `Days since last outage: ${loadJuniorStats(code).daysSinceOutage}.</p>`;
+  }
   drillEl.innerHTML =
     '<h3 class="exam-sim-subhead">Drill queue</h3>' +
     `<p class="progress-hint">${stats.due} due now · ${stats.unseen} unseen · ${stats.tracked} tracked ` +
