@@ -74,6 +74,44 @@
 
     <div class="card">
       <section class="setup-section">
+        <h2>Mode</h2>
+        <div class="radio-group">
+          <label>
+            <input type="radio" name="quiz-mode" value="practice" checked />
+            Practice — feedback after each question
+          </label>
+          <label>
+            <input type="radio" name="quiz-mode" value="mock" />
+            Mock exam — timed, mixed domains, no feedback until the end
+          </label>
+          <label>
+            <input type="radio" name="quiz-mode" value="drill" />
+            Drill — spaced repetition, misses come back sooner
+          </label>
+        </div>
+        <div id="mock-opts" class="mode-opts hidden">
+          <label class="timer-input-row">
+            Questions:
+            <input id="mock-count" type="number" min="5" max="300" value="50" class="inline-num" />
+          </label>
+          <label class="timer-input-row">
+            Time limit:
+            <input id="mock-minutes" type="number" min="5" max="600" value="120" class="inline-num" />
+            minutes
+          </label>
+          <p class="mode-hint" id="mock-hint"></p>
+        </div>
+        <div id="drill-opts" class="mode-opts hidden">
+          <label class="timer-input-row">
+            Questions:
+            <input id="drill-count" type="number" min="5" max="200" value="20" class="inline-num" />
+          </label>
+          <p class="mode-hint" id="drill-hint"></p>
+        </div>
+        <p class="mode-hint" id="gate-hint"></p>
+      </section>
+
+      <section class="setup-section">
         <h2>
           Domains
           <span class="section-actions">
@@ -180,7 +218,7 @@
   <div id="screen-results" class="screen">
     <div class="screen-header">
       <button class="btn-back" id="btn-back-results">← Home</button>
-      <span class="screen-title">Results</span>
+      <span class="screen-title" id="results-title">Results</span>
     </div>
 
     <div class="card">
@@ -195,6 +233,7 @@
         </div>
       </div>
       <p id="res-fraction" class="res-fraction"></p>
+      <div id="gate-banner" class="gate-banner hidden"></div>
 
       <h2>By domain</h2>
       <div id="domain-breakdown"></div>
@@ -224,6 +263,13 @@
         <select id="progress-exam-select" class="model-select"></select>
         <span id="progress-sync-note" class="progress-sync-note"></span>
       </div>
+    </div>
+
+    <div class="card">
+      <h2>Exam sim</h2>
+      <div id="progress-gate"></div>
+      <div id="progress-mocks"></div>
+      <div id="progress-drill"></div>
     </div>
 
     <div id="progress-empty" class="card empty-state hidden">
