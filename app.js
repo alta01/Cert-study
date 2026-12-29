@@ -129,6 +129,157 @@ function readAllLocalHistory() {
   return out.filter(r => r && r.id && r.examCode);
 }
 
+// ── Exam sim: spaced repetition (Leitner) ──────────────────────
+// Per-question state in localStorage: cs_srs_<code> = { [qid]: {box, seen,
+// correct, wrong, lastSeen, due} }. A correct answer promotes the question one
+// box (longer interval); a miss drops it back to box 1 (due immediately, so it
+// resurfaces in the next drill). Updated on every answered question, any mode.
+const SRS_PREFIX = 'cs_srs_';
+const SRS_INTERVALS_DAYS = { 1: 0, 2: 1, 3: 3, 4: 7, 5: 14 };
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function srsKey(code) { return SRS_PREFIX + (code || 'unknown'); }
+
+function loadSrs(code) {
+  try {
+    const raw = localStorage.getItem(srsKey(code));
+    const obj = raw ? JSON.parse(raw) : {};
+    return (obj && typeof obj === 'object' && !Array.isArray(obj)) ? obj : {};
+  } catch { return {}; }
+}
+
+function updateSrs(code, qid, correct) {
+  if (!code || qid == null) return;
+  const data  = loadSrs(code);
+  const entry = data[qid] || { box: 1, seen: 0, correct: 0, wrong: 0, lastSeen: 0, due: 0 };
+  entry.seen++;
+  if (correct) { entry.correct++; entry.box = Math.min(5, entry.box + 1); }
+  else         { entry.wrong++;   entry.box = 1; }
+  entry.lastSeen = Date.now();
+  entry.due      = entry.lastSeen + SRS_INTERVALS_DAYS[entry.box] * DAY_MS;
+  data[qid] = entry;
+  try { localStorage.setItem(srsKey(code), JSON.stringify(data)); }
+  catch { /* storage full */ }
+}
+
+function srsStats(code, questions) {
+  const data = loadSrs(code);
+  const now  = Date.now();
+  const byBox = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+  let due = 0, unseen = 0;
+  (questions || []).forEach(q => {
+    const e = data[q.id];
+    if (!e) { unseen++; return; }
+    byBox[e.box] = (byBox[e.box] || 0) + 1;
+    if (e.due <= now) due++;
+  });
+  return { due, unseen, byBox, tracked: Object.keys(data).length };
+}
+
+// ── Exam sim: mock pool + booking gate ─────────────────────────
+// Default mock size/time per exam; both are configurable on the setup screen.
+// SC-500 real exam is 40-60 questions in 120 minutes; CISSP (CAT) is 100-150
+// in 180. A mock counts toward the booking gate only at full size (>= 40).
+const MOCK_DEFAULTS = {
+  'SC-500': { count: 50,  minutes: 120 },
+  'CISSP':  { count: 125, minutes: 180 },
+};
+const FULL_MOCK_MIN_QUESTIONS = 40;
+const BOOKING_GATE_PCT = 85;
+
+function mockDefaults(code) {
+  return MOCK_DEFAULTS[code] || { count: 50, minutes: 120 };
+}
+
+function parseWeight(weight) {
+  const nums = String(weight || '').match(/\d+(?:\.\d+)?/g);
+  if (!nums || !nums.length) return null;
+  return nums.reduce((s, n) => s + parseFloat(n), 0) / nums.length;   // "25-30%" -> 27.5
+}
+
+// Mixed-domain pool sized like the real exam: questions allocated across
+// domains in proportion to their blueprint weights (bank share as fallback),
+// largest-remainder rounding, shortfalls redistributed to domains with stock.
+function buildMockPool(exam, count) {
+  const byDomain = new Map();
+  exam.questions.forEach(q => {
+    if (!byDomain.has(q.domain)) byDomain.set(q.domain, []);
+    byDomain.get(q.domain).push(q);
+  });
+  const domains = [...byDomain.keys()].sort((a, b) => a - b);
+  const total   = Math.min(count, exam.questions.length);
+
+  const meta = new Map((exam.exam.domains || []).map(d => [d.number, d]));
+  let weights = domains.map(d => parseWeight(meta.get(d)?.weight));
+  if (weights.some(w => w == null)) weights = domains.map(d => byDomain.get(d).length);
+  const weightSum = weights.reduce((s, w) => s + w, 0) || 1;
+
+  const alloc = domains.map((d, i) => {
+    const exact = total * weights[i] / weightSum;
+    return { domain: d, take: Math.min(Math.floor(exact), byDomain.get(d).length), frac: exact - Math.floor(exact) };
+  });
+  let assigned = alloc.reduce((s, a) => s + a.take, 0);
+  const byFrac = alloc.slice().sort((a, b) => b.frac - a.frac);
+  let i = 0;
+  while (assigned < total && byFrac.some(a => a.take < byDomain.get(a.domain).length)) {
+    const next = byFrac[i++ % byFrac.length];   // cycle: at most +1 per domain per pass
+    if (next.take >= byDomain.get(next.domain).length) continue;
+    next.take++; assigned++;
+  }
+
+  const pool = [];
+  alloc.forEach(a => pool.push(...shuffle(byDomain.get(a.domain).slice()).slice(0, a.take)));
+  return shuffle(pool);
+}
+
+// Drill pool: due questions first (lowest box, most overdue), then unseen,
+// then whatever comes due soonest. Misses land in box 1 due immediately, so
+// they lead the next drill.
+function buildDrillPool(exam, count) {
+  const data = loadSrs(exam.exam.code);
+  const now  = Date.now();
+  const rank = q => {
+    const e = data[q.id];
+    if (!e) return [1, 0, 0];                                   // unseen
+    if (e.due <= now) return [0, e.box, e.due];                 // due: low box, oldest first
+    return [2, e.due, e.box];                                   // not yet due: soonest first
+  };
+  return exam.questions.slice()
+    .sort((a, b) => {
+      const ra = rank(a), rb = rank(b);
+      return ra[0] - rb[0] || ra[1] - rb[1] || ra[2] - rb[2];
+    })
+    .slice(0, Math.min(count, exam.questions.length));
+}
+
+function fullMockAttempts(code) {
+  return loadHistory(code)
+    .filter(a => a.settings && a.settings.mode === 'mock' && a.settings.fullMock)
+    .sort((a, b) => new Date(a.completedAt) - new Date(b.completedAt));
+}
+
+// Booking gate: the last two consecutive full mocks both at 85% or higher.
+function bookingGate(code) {
+  const mocks = fullMockAttempts(code);
+  const lastTwo = mocks.slice(-2);
+  return {
+    mocks,
+    lastTwo,
+    ready: lastTwo.length === 2 && lastTwo.every(a => a.pct >= BOOKING_GATE_PCT),
+    qualifying: lastTwo.filter(a => a.pct >= BOOKING_GATE_PCT).length,
+  };
+}
+
+function gateText(code) {
+  const gate = bookingGate(code);
+  if (gate.ready) {
+    return `Booking gate met — last two full mocks at ${gate.lastTwo.map(a => a.pct + '%').join(' and ')} (85%+). Book it.`;
+  }
+  if (!gate.mocks.length) return 'Booking gate: no full mocks yet. Two consecutive full mocks at 85%+ and you book the real thing.';
+  const recent = gate.lastTwo.map(a => a.pct + '%').join(', ');
+  return `Booking gate: ${gate.qualifying}/2 — last full mock${gate.lastTwo.length > 1 ? 's' : ''}: ${recent}. Two in a row at 85%+ to book.`;
+}
+
 // ── Toast ──────────────────────────────────────────────────────
 function showToast(message, type, duration) {
   type     = type     || 'info';
@@ -388,6 +539,19 @@ function renderSetup() {
   document.getElementById('btn-none').onclick = () => document.querySelectorAll('.domain-cb').forEach(cb => { cb.checked = false; });
 
   document.querySelector('input[name="q-count"][value="all"]').checked = true;
+  document.querySelector('input[name="quiz-mode"][value="practice"]').checked = true;
+  const defaults = mockDefaults(exam.exam.code);
+  document.getElementById('mock-count').value   = Math.min(defaults.count, exam.questions.length);
+  document.getElementById('mock-minutes').value = defaults.minutes;
+  document.getElementById('mock-hint').textContent =
+    `Mixed across all ${exam.exam.domains?.length || 0} domains in blueprint proportion, answers scrambled, no feedback or live score until you finish. ` +
+    `Mocks of ${FULL_MOCK_MIN_QUESTIONS}+ questions count toward the booking gate.`;
+  const stats = srsStats(exam.exam.code, exam.questions);
+  document.getElementById('drill-hint').textContent =
+    `${stats.due} due now · ${stats.unseen} unseen · ${stats.tracked} tracked. Misses drop to box 1 and lead the next drill.`;
+  document.getElementById('gate-hint').textContent = gateText(exam.exam.code);
+  document.querySelectorAll('input[name="quiz-mode"]').forEach(r => { r.onchange = renderModeOpts; });
+  renderModeOpts();
   document.getElementById('opt-randomize').checked     = false;
   document.getElementById('opt-scramble').checked      = true;
   document.getElementById('opt-explain').checked       = true;
@@ -397,8 +561,21 @@ function renderSetup() {
   document.getElementById('timer-opts').classList.add('hidden');
 }
 
+function renderModeOpts() {
+  const mode = (document.querySelector('input[name="quiz-mode"]:checked') || {}).value || 'practice';
+  document.getElementById('mock-opts').classList.toggle('hidden', mode !== 'mock');
+  document.getElementById('drill-opts').classList.toggle('hidden', mode !== 'drill');
+  document.getElementById('btn-start').textContent =
+    mode === 'mock' ? 'Start mock exam →' : mode === 'drill' ? 'Start drill →' : 'Start Quiz →';
+}
+
 function gatherSettings() {
-  return {
+  const mode = (document.querySelector('input[name="quiz-mode"]:checked') || {}).value || 'practice';
+  const settings = {
+    mode:         mode,
+    mockCount:    parseInt(document.getElementById('mock-count').value) || 50,
+    mockMinutes:  parseInt(document.getElementById('mock-minutes').value) || 120,
+    drillCount:   parseInt(document.getElementById('drill-count').value) || 20,
     domains:      Array.from(document.querySelectorAll('.domain-cb:checked')).map(cb => parseInt(cb.value)),
     countMode:    (document.querySelector('input[name="q-count"]:checked') || {}).value || 'all',
     customCount:  parseInt(document.getElementById('custom-count').value) || 20,
@@ -410,6 +587,17 @@ function gatherSettings() {
     timedMode:    document.getElementById('opt-timed').checked        || false,
     timerMinutes: parseInt(document.getElementById('timer-minutes').value) || 90,
   };
+  if (mode === 'mock') {
+    // Exam conditions: every domain, always timed, no feedback until results.
+    settings.domains      = (App.current.exam.domains || []).map(d => d.number);
+    settings.timedMode    = true;
+    settings.timerMinutes = settings.mockMinutes;
+    settings.showExplain  = false;
+  } else if (mode === 'drill') {
+    settings.domains   = (App.current.exam.domains || []).map(d => d.number);
+    settings.timedMode = false;
+  }
+  return settings;
 }
 
 // ── Quiz ───────────────────────────────────────────────────────
@@ -418,13 +606,17 @@ function startQuiz(retryPool) {
   App.answers  = {};
   App.idx      = 0;
 
-  var pool = retryPool || App.current.questions.filter(q =>
-    App.settings.domains.includes(q.domain)
-  );
-
-  if (App.settings.randomize) pool = shuffle(pool.slice());
-  if (!retryPool && App.settings.countMode === 'custom') {
-    pool = pool.slice(0, App.settings.customCount);
+  var pool;
+  if (retryPool) {
+    pool = retryPool;
+  } else if (App.settings.mode === 'mock') {
+    pool = buildMockPool(App.current, App.settings.mockCount);
+  } else if (App.settings.mode === 'drill') {
+    pool = buildDrillPool(App.current, App.settings.drillCount);
+  } else {
+    pool = App.current.questions.filter(q => App.settings.domains.includes(q.domain));
+    if (App.settings.randomize) pool = shuffle(pool.slice());
+    if (App.settings.countMode === 'custom') pool = pool.slice(0, App.settings.customCount);
   }
 
   if (pool.length === 0) { alert('No questions match the selected filters.'); return; }
@@ -445,8 +637,13 @@ function startQuiz(retryPool) {
 }
 
 function handleTimerExpiry() {
-  var q = App.pool[App.idx];
-  if (q && !App.answers[q.id]) App.answers[q.id] = { selected: null, correct: false };
+  // Time's up: everything unanswered counts as a miss, exam-style.
+  App.pool.forEach(q => {
+    if (!App.answers[q.id]) {
+      App.answers[q.id] = { selected: null, correct: false };
+      updateSrs(App.current && App.current.exam && App.current.exam.code, q.id, false);
+    }
+  });
   clearSession(App.current && App.current.exam && App.current.exam.code);
   showResults();
 }
@@ -459,7 +656,9 @@ function renderQuestion() {
 
   document.getElementById('q-label').textContent      = 'Q ' + (App.idx + 1) + ' / ' + total;
   document.getElementById('progress-bar').style.width = ((App.idx / total) * 100) + '%';
-  document.getElementById('score-live').textContent   = correct + ' / ' + answered;
+  document.getElementById('score-live').textContent   = App.settings.mode === 'mock'
+    ? answered + ' answered'                              // no live score under exam conditions
+    : correct + ' / ' + answered;
   document.getElementById('q-badge').textContent      = 'Domain ' + q.domain;
   document.getElementById('q-topic').textContent      = q.topic || '';
   document.getElementById('q-text').innerHTML         = esc(q.question).replace(/\n/g, '<br>');
@@ -484,6 +683,9 @@ function renderQuestion() {
   var submit = document.getElementById('btn-submit');
   var next   = document.getElementById('btn-next');
   submit.disabled = true;
+  submit.textContent = App.settings.mode === 'mock'
+    ? (App.idx === total - 1 ? 'Finish exam →' : 'Next →')
+    : 'Submit';
   submit.classList.remove('hidden');
   next.classList.add('hidden');
   document.getElementById('explanation').classList.add('hidden');
@@ -498,6 +700,18 @@ function submitAnswer() {
   var q         = App.pool[App.idx];
   var isCorrect = sel === q.answer;
   App.answers[q.id] = { selected: sel, correct: isCorrect };
+  updateSrs(App.current && App.current.exam && App.current.exam.code, q.id, isCorrect);
+
+  if (App.settings.mode === 'mock') {
+    // Exam conditions: record and move on. No reveal, no explanation, no
+    // going back — the breakdown and misses wait on the results screen.
+    if (App.settings.saveProgress) saveSession();
+    if (App.idx === App.pool.length - 1) { showResults(); return; }
+    App.idx++;
+    if (App.settings.saveProgress) saveSession();
+    renderQuestion();
+    return;
+  }
 
   document.querySelectorAll('input[name="q-ans"]').forEach(r => {
     r.disabled = true;
@@ -596,9 +810,32 @@ function showResults() {
     correct:     correct,
     pct:         pct,
     domains:     Object.entries(stats).map(([num, d]) => ({ number: +num, name: d.name, correct: d.c, total: d.t })),
-    settings:    { domains: App.settings.domains, countMode: App.settings.countMode, timedMode: App.settings.timedMode },
+    settings:    {
+      domains: App.settings.domains,
+      countMode: App.settings.countMode,
+      timedMode: App.settings.timedMode,
+      mode: App.settings.mode || 'practice',
+      questionCount: total,
+      fullMock: App.settings.mode === 'mock' && total >= FULL_MOCK_MIN_QUESTIONS,
+    },
     completedAt: new Date().toISOString(),
   });
+
+  document.getElementById('results-title').textContent =
+    App.settings.mode === 'mock' ? 'Mock exam results'
+    : App.settings.mode === 'drill' ? 'Drill results'
+    : 'Results';
+
+  // Booking gate, evaluated after this attempt is recorded so a second
+  // consecutive 85%+ full mock flips it immediately.
+  var gateBanner = document.getElementById('gate-banner');
+  if (App.settings.mode === 'mock') {
+    var gate = bookingGate(App.current.exam.code);
+    gateBanner.textContent = gateText(App.current.exam.code);
+    gateBanner.className = 'gate-banner' + (gate.ready ? ' ready' : '');
+  } else {
+    gateBanner.className = 'gate-banner hidden';
+  }
 
   document.getElementById('domain-breakdown').innerHTML = Object.entries(stats)
     .sort(([a], [b]) => +a - +b)
@@ -683,6 +920,8 @@ async function renderProgress(code) {
   attempts.sort((a, b) => new Date(a.completedAt) - new Date(b.completedAt));
   if (code && signedIn) writeHistory(code, attempts);   // keep local cache warm
 
+  renderProgressExamSim(code);
+
   if (!attempts.length) {
     body.classList.add('hidden');
     empty.classList.remove('hidden');
@@ -694,6 +933,36 @@ async function renderProgress(code) {
   renderProgressSummary(attempts);
   renderProgressTrend(attempts);
   renderProgressDomains(attempts);
+}
+
+// Booking gate, recent full mocks, and drill queue for the selected exam.
+// Per-domain accuracy lives in "Domain mastery" below; this card is the
+// exam-sim scoreboard at a glance.
+function renderProgressExamSim(code) {
+  var gateEl  = document.getElementById('progress-gate');
+  var mocksEl = document.getElementById('progress-mocks');
+  var drillEl = document.getElementById('progress-drill');
+  if (!gateEl || !code) return;
+
+  var gate = bookingGate(code);
+  gateEl.innerHTML = `<div class="gate-banner${gate.ready ? ' ready' : ''}">${esc(gateText(code))}</div>`;
+
+  var recent = gate.mocks.slice(-5).reverse();
+  mocksEl.innerHTML = recent.length
+    ? '<h3 class="exam-sim-subhead">Recent full mocks</h3>' + recent.map(a =>
+        `<div class="focus-item">
+          <span class="focus-dom">${esc(new Date(a.completedAt).toLocaleDateString())} · ${a.total} questions</span>
+          <span class="mock-pct ${a.pct >= BOOKING_GATE_PCT ? 'pass' : 'fail'}">${a.pct}%</span>
+        </div>`
+      ).join('')
+    : '<p class="progress-hint">No full mocks yet — run one from the setup screen (Mock exam mode).</p>';
+
+  var exam  = App.exams.find(e => e.exam.code === code);
+  var stats = srsStats(code, exam ? exam.questions : []);
+  drillEl.innerHTML =
+    '<h3 class="exam-sim-subhead">Drill queue</h3>' +
+    `<p class="progress-hint">${stats.due} due now · ${stats.unseen} unseen · ${stats.tracked} tracked ` +
+    `(box 1: ${stats.byBox[1]}, 2: ${stats.byBox[2]}, 3: ${stats.byBox[3]}, 4: ${stats.byBox[4]}, 5: ${stats.byBox[5]})</p>`;
 }
 
 function renderProgressSummary(attempts) {
