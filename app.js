@@ -149,15 +149,27 @@ function loadSrs(code) {
   } catch { return {}; }
 }
 
-function updateSrs(code, qid, correct) {
+
+// outcome: true/'promote' (box up), false/'demote' (box 1), or 'keep'
+// (seen, box unchanged, due tomorrow). Junior mode uses 'keep' when Lucas
+// picks the right action but teaches Derek the wrong reason: the action
+// landed, the lesson did not, so the question comes back soon without
+// being treated as a full miss.
+function updateSrs(code, qid, outcome) {
   if (!code || qid == null) return;
   const data  = loadSrs(code);
   const entry = data[qid] || { box: 1, seen: 0, correct: 0, wrong: 0, lastSeen: 0, due: 0 };
   entry.seen++;
-  if (correct) { entry.correct++; entry.box = Math.min(5, entry.box + 1); }
-  else         { entry.wrong++;   entry.box = 1; }
+  if (outcome === true || outcome === 'promote') {
+    entry.correct++; entry.box = Math.min(5, entry.box + 1);
+  } else if (outcome === 'keep') {
+    entry.partial = (entry.partial || 0) + 1;
+  } else {
+    entry.wrong++; entry.box = 1;
+  }
   entry.lastSeen = Date.now();
-  entry.due      = entry.lastSeen + SRS_INTERVALS_DAYS[entry.box] * DAY_MS;
+  entry.due = entry.lastSeen +
+    (outcome === 'keep' ? DAY_MS : SRS_INTERVALS_DAYS[entry.box] * DAY_MS);
   data[qid] = entry;
   try { localStorage.setItem(srsKey(code), JSON.stringify(data)); }
   catch { /* storage full */ }
@@ -284,17 +296,26 @@ function gateText(code) {
 // ── Junior on call: reverse-teach Derek ────────────────────────
 // Lucas plays the senior; Derek is the severely incompetent, supremely
 // confident junior who is always one click from prod. Questions are drawn
-// exactly like Drill (same Leitner SRS, same boxes). A correct answer keeps
-// the environment calm. A wrong answer means Derek broke something: an
-// incident opens at SEV3, the correct answer is shown as the correction
-// Lucas should have given him, and the next question is the fix-it. A wrong
-// fix-it escalates severity (SEV3, then SEV2, then SEV1 with the pager
-// going off); a correct fix-it closes the incident. Derek dialogue is
-// flavor text only. Bank questions and options render as-is.
+// exactly like Drill (same Leitner SRS, same boxes). The loop is teaching,
+// not just answering: Derek states his (wrong) gut instinct, Lucas picks
+// what Derek should do, then Derek asks why and Lucas picks the
+// explanation. Right action + right explanation writes a solid lesson
+// into Derek's runbook. Right action + wrong explanation means Derek
+// ships the right thing for the wrong reason and writes the wrong lesson
+// down, confidently. Wrong action breaks prod: an incident opens at SEV3,
+// escalates on wrong fix-its (SEV2, then SEV1 with the pager), and closes
+// on a correct fix-it. Later questions make Derek cite his runbook,
+// including the bad lessons, and teaching him right on a cited bad lesson
+// repairs it. Facility damage accumulates across the shift in the
+// animatic and only partly decays: scars stay. Bank questions and options
+// render as-is; explanations come from the bank's own rationales.
 const JUNIOR_PREFIX = 'cs_junior_';
 const DEREK_COMPETENCE_START = 12;
 const DEREK_COMPETENCE_CAP   = 38;   // well below competent, permanently
 const DEREK_COMPETENCE_FLOOR = 3;
+const DEREK_RUNBOOK_CAP = 200;
+const DEREK_CITATION_GAP = 3;        // cite the runbook at most every 3rd question
+const DEREK_DAMAGE_LABELS = ['intact', 'scuffed', 'smoking', 'on fire', 'dire'];
 
 const DEREK_LINES = {
   pre: [
@@ -385,20 +406,27 @@ const DEREK_LINES = {
 
 function juniorKey(code) { return JUNIOR_PREFIX + (code || 'unknown'); }
 
+
 function defaultJuniorStats() {
   return {
     incidentsCaused: 0, incidentsResolved: 0, longestCalmStreak: 0,
     competence: DEREK_COMPETENCE_START, daysSinceOutage: 0,
     answers: 0, correct: 0,
+    teachAnswers: 0, teachCorrect: 0,
+    lessonsTaught: 0, lessonsRepaired: 0,
+    runbook: [],                  // Derek's lessons, solid/shaky/wrong
   };
 }
+
 
 function loadJuniorStats(code) {
   try {
     const raw = localStorage.getItem(juniorKey(code));
     const obj = raw ? JSON.parse(raw) : {};
-    return Object.assign(defaultJuniorStats(),
+    const stats = Object.assign(defaultJuniorStats(),
       (obj && typeof obj === 'object' && !Array.isArray(obj)) ? obj : {});
+    if (!Array.isArray(stats.runbook)) stats.runbook = [];
+    return stats;
   } catch { return defaultJuniorStats(); }
 }
 
@@ -406,6 +434,7 @@ function saveJuniorStats(code, stats) {
   try { localStorage.setItem(juniorKey(code), JSON.stringify(stats)); }
   catch { /* storage full */ }
 }
+
 
 function newJuniorSession(stats) {
   return {
@@ -416,7 +445,22 @@ function newJuniorSession(stats) {
     lastLines: {},                // pool name -> last index, avoids immediate repeats
     anim: 'idle',                 // animatic state: idle|celebrate|panic|sev1|resolved
     currentLineFor: null, currentLine: '',
+    damage: 0, damagePeak: 0,     // facility damage, scars never fully decay
+    plan: null,                   // per-question belief/citation, set once
+    teach: null,                  // pending teach step after an action pick
+    questionsSeen: 0, lastCitationAt: -DEREK_CITATION_GAP + 1,
+    lessonsTaught: 0, lessonsSolid: 0, lessonsShaky: 0, lessonsWrong: 0,
+    lessonsRepaired: 0, teachCorrect: 0, teachTotal: 0,
+    runbookOpen: false,
+    shiftSeed: Math.random().toString(36).slice(2, 10),
   };
+}
+
+// Sessions saved by older builds lack the teaching fields; fill defaults
+// without losing incident/streak state.
+function normalizeJuniorSession(state, stats) {
+  if (!state || typeof state !== 'object') return newJuniorSession(stats);
+  return Object.assign(newJuniorSession(stats), state);
 }
 
 // Random line from a pool, never the same one twice in a row.
@@ -555,6 +599,333 @@ function juniorIncidentNarrative(state, q, chosenText) {
     ', straight to prod, no staging, no rollback. ' + flavor;
 }
 
+// ── Facility damage ────────────────────────────────────────────
+// Cumulative across the shift. Wrong actions and wrong lessons damage
+// the office; good teaching and incident resolutions repair some of it,
+// but the scar floor means it never returns to pristine mid-shift:
+// after any incident the best it gets is stage 1 (scuffed), after a
+// stage 3 fire the floor is stage 2 (smoking).
+function juniorDamageStage(state) {
+  const d = (state && state.damage) || 0;
+  return Math.max(0, Math.min(4, Math.floor(d)));
+}
+function juniorAddDamage(state, amount) {
+  state.damage = Math.min(4.49, (state.damage || 0) + amount);
+  state.damagePeak = Math.max(state.damagePeak || 0, juniorDamageStage(state));
+  return juniorDamageStage(state);
+}
+function juniorDecayDamage(state, amount) {
+  const peak = state.damagePeak || 0;
+  const floor = peak >= 3 ? 2 : peak >= 1 ? 1 : 0;
+  state.damage = Math.max(floor, (state.damage || 0) - amount);
+  return juniorDamageStage(state);
+}
+
+// ── Teach step: explanation options from the bank's rationales ──
+// SC-500 carries a rationale per option, so the teach options are those
+// four explanations (correct one justifies the right action, the others
+// explain why the tempting wrong actions fail), markers stripped and
+// order shuffled so position gives nothing away. CISSP has one rationale
+// per question, so the correct explanation is its key sentence and the
+// distractors are key sentences from other questions in the same domain,
+// length-matched so the right one cannot be spotted by verbosity.
+function derekSentences(text) {
+  const t = derekClean(text);
+  const out = [];
+  let start = 0;
+  for (let i = 0; i < t.length; i++) {
+    if ('.!?'.includes(t[i]) && (i === t.length - 1 || t[i + 1] === ' ')) {
+      const s = t.slice(start, i + 1).trim();
+      if (s) out.push(s);
+      start = i + 1;
+    }
+  }
+  const tail = t.slice(start).trim();
+  if (tail) out.push(tail);
+  return out.length ? out : [t];
+}
+
+// One explanation, trimmed to a comparable length: whole sentences up to
+// the cap, never a mid-sentence cut unless the first sentence is huge.
+function derekExplanationText(text, cap) {
+  let t = derekClean(text).replace(/^(Correct|Incorrect)\.\s*/i, '');
+  const limit = cap || 210;
+  if (t.length <= limit) return t;
+  const sentences = derekSentences(t);
+  let out = sentences[0];
+  for (let i = 1; i < sentences.length && (out + ' ' + sentences[i]).length <= limit; i++) {
+    out += ' ' + sentences[i];
+  }
+  if (out.length > limit + 60) {
+    const cut = out.slice(0, limit);
+    out = cut.slice(0, cut.lastIndexOf(' ')) + '…';
+  }
+  return out;
+}
+
+function derekKeySentence(text) {
+  const sentences = derekSentences(text);
+  let out = sentences[0] || '';
+  if (out.length < 70 && sentences[1]) out += ' ' + sentences[1];
+  return derekExplanationText(out);
+}
+
+function derekWordSet(text) {
+  return new Set(derekClean(text).toLowerCase().split(/[^a-z0-9]+/)
+    .filter(w => w.length > 3));
+}
+
+function buildTeachOptions(q, bankQuestions, seedKey) {
+  const keys = Object.keys(q.options || {}).sort();
+  let options = null;
+  let source = 'rationale';
+  if (q.optionRationales &&
+      keys.every(k => (q.optionRationales[k] || '').trim().length > 10)) {
+    source = 'optionRationales';
+    options = keys.map(k => ({
+      text: derekExplanationText(q.optionRationales[k]),
+      correct: k === q.answer,
+    }));
+  } else {
+    const correctText = derekKeySentence(q.rationale || '');
+    const topicWords = derekWordSet((q.topic || '') + ' ' + correctText);
+    const candidates = (bankQuestions || [])
+      .filter(c => c.id !== q.id && c.domain === q.domain && c.rationale)
+      .map(c => {
+        const text = derekKeySentence(c.rationale);
+        const words = derekWordSet((c.topic || '') + ' ' + text);
+        let shared = 0;
+        words.forEach(w => { if (topicWords.has(w)) shared++; });
+        return {
+          text,
+          score: Math.abs(Math.log((text.length + 1) / (correctText.length + 1)))
+                 - Math.min(shared, 6) * 0.06,
+          tie: hashSeed((seedKey || '') + ':teachcand:' + q.id + ':' + c.id),
+        };
+      })
+      .filter(c => c.text && c.text !== correctText && !/\bOption [A-D]\b/.test(c.text))
+      .sort((a, b) => a.score - b.score || a.tie - b.tie);
+    const picked = [];
+    const seenText = new Set([correctText]);
+    for (const c of candidates) {
+      if (picked.length >= 3) break;
+      if (seenText.has(c.text)) continue;
+      seenText.add(c.text);
+      picked.push({ text: c.text, correct: false });
+    }
+    options = [{ text: correctText, correct: true }].concat(picked);
+  }
+  const rand = seededRandom(hashSeed((seedKey || '') + ':teach:' + q.id));
+  for (let i = options.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    const t = options[i]; options[i] = options[j]; options[j] = t;
+  }
+  return { options, source };
+}
+
+// Derek's gut instinct: the wrong option most similar to the right one,
+// the tempting distractor he would have shipped on his own.
+function derekBeliefKey(q, seedKey) {
+  const correctWords = derekWordSet(q.options[q.answer] || '');
+  const wrong = Object.keys(q.options || {}).filter(k => k !== q.answer);
+  let best = wrong[0], bestScore = -Infinity;
+  wrong.forEach(k => {
+    const words = derekWordSet(q.options[k] || '');
+    let shared = 0;
+    words.forEach(w => { if (correctWords.has(w)) shared++; });
+    const jitter = (hashSeed((seedKey || '') + ':belief:' + q.id + ':' + k) % 100) / 400;
+    const score = shared + jitter;
+    if (score > bestScore) { bestScore = score; best = k; }
+  });
+  return best;
+}
+
+const DEREK_BELIEF_REASONS = [
+  'it is simpler, and simpler is basically secure',
+  'it covers everything in one move, which is efficient',
+  'the defaults are basically a recommendation from the vendor',
+  'it worked in the lab, and prod is just a bigger lab',
+  'nobody has complained about it yet, which is the same as approval',
+  'it is what the forum post said, and that person had a profile picture',
+  'more access means fewer tickets, and tickets are the real vulnerability',
+  'it is faster, and the business loves fast',
+  'if it were wrong, someone would have stopped me by now',
+  'it looks like what a senior would do, probably',
+];
+
+// ── Derek's runbook ────────────────────────────────────────────
+// The progress artifact: every teach step writes or updates a lesson.
+// Solid = right action taught for the right reason. Shaky = right reason,
+// wrong action (Derek is confused but the principle is on paper). Wrong =
+// Lucas taught a wrong reason and Derek wrote it down with confidence.
+function juniorRecordLesson(state, stats, q, teach) {
+  const status = teach.actionCorrect && teach.correct ? 'solid'
+    : !teach.actionCorrect && teach.correct ? 'shaky' : 'wrong';
+  const lesson = teach.correct ? teach.correctText : teach.chosenText;
+  if (!Array.isArray(stats.runbook)) stats.runbook = [];
+  const id = 'q' + q.id;
+  let entry = stats.runbook.find(e => e.id === id);
+  const repaired = !!(entry && entry.status !== 'solid' && status === 'solid');
+  const degraded = !!(entry && entry.status === 'solid' && status !== 'solid');
+  if (!entry) {
+    entry = { id, qid: q.id, repairs: 0, timesCited: 0 };
+    stats.runbook.push(entry);
+  }
+  entry.domain = q.domain;
+  entry.domainName = q.domainName || ('Domain ' + q.domain);
+  entry.topic = q.topic || null;
+  entry.subject = derekSubject(q).text;
+  entry.lesson = lesson;
+  entry.status = status;
+  entry.taughtAt = Date.now();
+  if (repaired) entry.repairs = (entry.repairs || 0) + 1;
+  stats.runbook.sort((a, b) => (a.taughtAt || 0) - (b.taughtAt || 0));
+  if (stats.runbook.length > DEREK_RUNBOOK_CAP) {
+    stats.runbook = stats.runbook.slice(-DEREK_RUNBOOK_CAP);
+  }
+  state.lessonsTaught++;
+  stats.lessonsTaught = (stats.lessonsTaught || 0) + 1;
+  if (status === 'solid') state.lessonsSolid++;
+  else if (status === 'shaky') state.lessonsShaky++;
+  else state.lessonsWrong++;
+  if (repaired) {
+    state.lessonsRepaired++;
+    stats.lessonsRepaired = (stats.lessonsRepaired || 0) + 1;
+  }
+  return { entry, status, repaired, degraded };
+}
+
+function juniorRunbookCounts(stats) {
+  const book = (stats && stats.runbook) || [];
+  return {
+    total: book.length,
+    solid: book.filter(e => e.status === 'solid').length,
+    shaky: book.filter(e => e.status === 'shaky').length,
+    wrong: book.filter(e => e.status === 'wrong').length,
+  };
+}
+
+function juniorRunbookHtml(stats, limit) {
+  const book = ((stats && stats.runbook) || []).slice().reverse();
+  if (!book.length) {
+    return '<p class="junior-runbook-empty">Nothing written yet. ' +
+      'Teach him something and he will write it down. Possibly wrong.</p>';
+  }
+  const shown = book.slice(0, limit || 12);
+  const items = shown.map(e =>
+    `<li class="junior-lesson junior-lesson--${esc(e.status)}">
+       <span class="junior-lesson-badge">${esc(e.status)}</span>
+       <span class="junior-lesson-body"><strong>${esc(e.subject)}</strong>
+       <span class="junior-lesson-text">${esc(e.lesson)}</span></span>
+     </li>`).join('');
+  const more = book.length > shown.length
+    ? `<li class="junior-lesson-more">and ${book.length - shown.length} older lesson${book.length - shown.length === 1 ? '' : 's'} in the book</li>`
+    : '';
+  return `<ul class="junior-runbook-list">${items}${more}</ul>`;
+}
+
+// Derek applies his runbook, including the bad parts. Same topic beats
+// same domain; a wrong or shaky lesson beats a solid one at the same
+// level, because that is where the teaching payoff is. Capped to at most
+// one citation every DEREK_CITATION_GAP questions.
+function findRunbookCitation(state, stats, q) {
+  if (state.questionsSeen - state.lastCitationAt < DEREK_CITATION_GAP) return null;
+  const book = (stats && stats.runbook) || [];
+  const rank = e => {
+    const sameTopic = !!(q.topic && e.topic && e.topic === q.topic);
+    const sameDomain = e.domain === q.domain;
+    if (!sameTopic && !sameDomain) return null;
+    return (sameTopic ? 0 : 2) + (e.status === 'solid' ? 1 : 0);
+  };
+  let best = null, bestRank = Infinity;
+  book.forEach(e => {
+    const r = rank(e);
+    if (r != null && r < bestRank) { bestRank = r; best = e; }
+  });
+  return best;
+}
+
+function derekLessonQuote(entry) {
+  let t = derekClean(entry.lesson);
+  if (t.length > 150) {
+    const cut = t.slice(0, 150);
+    t = cut.slice(0, cut.lastIndexOf(' ')) + '…';
+  }
+  return t;
+}
+
+// Per-question plan, chosen once: Derek's stated belief or runbook
+// citation plus the pre-question line. Stored on the session so
+// re-renders and resumes never reshuffle what he said.
+function ensureJuniorPlan(state, stats, q) {
+  if (state.plan && state.plan.qid === q.id) return state.plan;
+  state.questionsSeen++;
+  const beliefKey = derekBeliefKey(q, state.shiftSeed);
+  const citation = findRunbookCitation(state, stats, q);
+  const plan = {
+    qid: q.id, beliefKey,
+    beliefText: derekOptionText(q, beliefKey),
+    citationId: citation ? citation.id : null,
+    citationStatus: citation ? citation.status : null,
+  };
+  if (citation) {
+    state.lastCitationAt = state.questionsSeen;
+    citation.timesCited = (citation.timesCited || 0) + 1;
+    const quote = derekLessonQuote(citation);
+    plan.line = citation.status === 'solid'
+      ? `Derek: "Okay, ${derekSubject(q).text}. Per your runbook: \"${quote}\" So that is the move, right? I have it laminated and everything."`
+      : `Derek: "Okay, ${derekSubject(q).text}. Per your runbook: \"${quote}\" You taught me that. I have been applying it everywhere. Everywhere."`;
+  } else {
+    const reason = DEREK_BELIEF_REASONS[
+      hashSeed(state.shiftSeed + ':reason:' + q.id) % DEREK_BELIEF_REASONS.length];
+    plan.reason = reason;
+    plan.line = juniorPreLine(state, q).replace(/"$/,
+      ` My gut says: ${plan.beliefText}, because ${reason}. Talk me out of it."`);
+  }
+  state.plan = plan;
+  state.currentLineFor = q.id;
+  state.currentLine = plan.line;
+  return plan;
+}
+
+const DEREK_TEACH_PROMPTS = [
+  'Derek: "Hold on. Before I ship it, why? Explain it like I am going to quote you in the runbook, because I am."',
+  'Derek: "Okay, but why that one and not mine? Give me the reason. I will write it down word for word."',
+  'Derek: "Wait, I need the why for the change ticket. And for my understanding. Mostly the ticket."',
+  'Derek: "Convince me. What makes that the right move? I am taking notes and I take them confidently."',
+  'Derek: "Before this goes anywhere: why does that work? Teach me. I am a sponge. A confident sponge."',
+];
+
+function juniorTeachPrompt(state, q) {
+  const plan = state.plan;
+  if (plan && plan.citationId && plan.citationStatus !== 'solid') {
+    return 'Derek: "But you said the runbook thing. So which is it? ' +
+      'Explain why, slowly, and I will fix the book. In pen."';
+  }
+  return DEREK_TEACH_PROMPTS[
+    hashSeed(state.shiftSeed + ':teachprompt:' + q.id) % DEREK_TEACH_PROMPTS.length];
+}
+
+// Derek repeats the lesson back as he writes it. Wrong lessons get
+// repeated with total confidence, which is the whole problem.
+function juniorRepeatLine(state, q, teach, lesson) {
+  const quote = derekLessonQuote(lesson.entry);
+  if (lesson.repaired) {
+    return `Derek: "Huh. So the runbook was wrong. Updating it now: \"${quote}\" ` +
+      'I will be telling people I caught this myself."';
+  }
+  if (lesson.status === 'solid') {
+    return `Derek: "Writing it in the runbook: \"${quote}\" ` +
+      'See? I learn. I am basically senior now."';
+  }
+  if (lesson.status === 'shaky') {
+    return `Derek: "Wait. That is not what we just did. Writing down your version anyway: \"${quote}\" ` +
+      'Confusing. I will apply it creatively."';
+  }
+  return `Derek: "Got it. Runbook says: \"${quote}\" ` +
+    'I will be applying that everywhere from now on. Everywhere."';
+}
+
 // ── Derek animatic ─────────────────────────────────────────────
 // A little inline-SVG scene: Derek at his terminal, server rack beside
 // him. Pure CSS animation keyed off the container state class; no assets,
@@ -569,19 +940,50 @@ const DEREK_ANIM_LABELS = {
   resolved: 'Derek relieved, rack lights green again',
 };
 
-function derekAnimaticHtml(anim) {
+function derekAnimaticHtml(anim, damageStage) {
   const state = DEREK_ANIM_LABELS[anim] ? anim : 'idle';
-  return `<div class="derek-anim derek-anim--${state}" role="img" aria-label="${esc(DEREK_ANIM_LABELS[state])}">
+  const dmg = Math.max(0, Math.min(4, damageStage || 0));
+  const label = DEREK_ANIM_LABELS[state] +
+    (dmg ? `, facility damage stage ${dmg} (${DEREK_DAMAGE_LABELS[dmg]})` : '');
+  return `<div class="derek-anim derek-anim--${state} derek-damage-${dmg}" role="img" aria-label="${esc(label)}">
   <svg viewBox="0 0 340 150" aria-hidden="true" focusable="false">
+    <rect x="2" y="2" width="336" height="132" rx="8" class="da-wall"/>
+    <g class="da-ceiling-light">
+      <line x1="170" y1="2" x2="170" y2="12" class="da-light-cord"/>
+      <path d="M152 20 L188 20 L180 11 L160 11 Z" class="da-light-shade"/>
+      <circle cx="170" cy="23" r="4" class="da-bulb"/>
+    </g>
+    <g class="da-sign">
+      <rect x="12" y="14" width="86" height="30" rx="3" class="da-sign-board"/>
+      <text x="55" y="27" text-anchor="middle" class="da-sign-text">DAYS SINCE</text>
+      <text x="55" y="39" text-anchor="middle" class="da-sign-text">LAST OUTAGE</text>
+    </g>
+    <g class="da-stickies">
+      <rect x="112" y="18" width="13" height="13" class="da-sticky da-sticky-a"/>
+      <rect x="128" y="26" width="13" height="13" class="da-sticky da-sticky-b"/>
+      <rect x="214" y="16" width="13" height="13" class="da-sticky da-sticky-c"/>
+      <rect x="230" y="30" width="13" height="13" class="da-sticky da-sticky-a"/>
+    </g>
+    <g class="da-coworker">
+      <circle cx="34" cy="86" r="8" class="da-coworker-head"/>
+      <path d="M34 94 L30 112 M30 112 L20 128 M30 112 L42 124 M33 100 L46 94 M33 100 L22 108" class="da-coworker-body"/>
+      <path d="M6 92 h14 M2 102 h16 M8 112 h12" class="da-motion"/>
+    </g>
+    <g class="da-boss">
+      <circle cx="238" cy="52" r="13" class="da-boss-head"/>
+      <path d="M220 132 L224 78 Q238 68 252 78 L256 132 Z" class="da-boss-body"/>
+      <path d="M224 92 L252 104 M252 92 L224 104" class="da-boss-arms"/>
+    </g>
     <line x1="8" y1="134" x2="332" y2="134" class="da-floor"/>
+    <path d="M60 138 q30 -7 58 0 q26 6 52 -1 q30 -7 62 0" class="da-cables"/>
     <g class="da-rack">
       <circle cx="295" cy="11" r="6" class="da-beacon"/>
       <rect x="288" y="16" width="14" height="5" class="da-rack-frame"/>
       <rect x="266" y="21" width="58" height="113" rx="6" class="da-rack-frame"/>
-      <rect x="274" y="29" width="42" height="19" rx="3" class="da-rack-unit"/>
-      <rect x="274" y="54" width="42" height="19" rx="3" class="da-rack-unit"/>
-      <rect x="274" y="79" width="42" height="19" rx="3" class="da-rack-unit"/>
-      <rect x="274" y="104" width="42" height="19" rx="3" class="da-rack-unit"/>
+      <rect x="274" y="29" width="42" height="19" rx="3" class="da-rack-unit da-unit-1"/>
+      <rect x="274" y="54" width="42" height="19" rx="3" class="da-rack-unit da-unit-2"/>
+      <rect x="274" y="79" width="42" height="19" rx="3" class="da-rack-unit da-unit-3"/>
+      <rect x="274" y="104" width="42" height="19" rx="3" class="da-rack-unit da-unit-4"/>
       <circle cx="281" cy="38" r="3" class="da-light da-light-1"/>
       <circle cx="281" cy="63" r="3" class="da-light da-light-2"/>
       <circle cx="281" cy="88" r="3" class="da-light da-light-3"/>
@@ -590,6 +992,19 @@ function derekAnimaticHtml(anim) {
       <line x1="290" y1="63" x2="310" y2="63" class="da-slot"/>
       <line x1="290" y1="88" x2="310" y2="88" class="da-slot"/>
       <line x1="290" y1="113" x2="310" y2="113" class="da-slot"/>
+      <g class="da-fire">
+        <path d="M282 104 q-5 -14 3 -22 q2 7 6 9 q-1 -10 5 -16 q8 10 5 20 q6 -3 7 -9 q7 9 2 18 Z" class="da-flame da-flame-outer"/>
+        <path d="M289 104 q-3 -9 2 -14 q4 5 4 9 q3 -4 3 -8 q5 7 1 13 Z" class="da-flame da-flame-inner"/>
+      </g>
+      <g class="da-smoke">
+        <path d="M284 24 q-6 -8 0 -14 q6 -6 2 -12" class="da-smoke-wisp da-smoke-1"/>
+        <path d="M300 24 q6 -8 0 -14 q-6 -6 -2 -12" class="da-smoke-wisp da-smoke-2"/>
+      </g>
+    </g>
+    <g class="da-sprinkler">
+      <line x1="252" y1="6" x2="330" y2="6" class="da-sprinkler-pipe"/>
+      <path d="M262 12 v7 M282 12 v9 M302 12 v7 M320 12 v9" class="da-drops"/>
+      <path d="M272 26 v6 M292 28 v6 M312 26 v6" class="da-drops da-drops-2"/>
     </g>
     <g class="da-monitor">
       <rect x="132" y="48" width="78" height="54" rx="5" class="da-monitor-frame"/>
@@ -611,6 +1026,7 @@ function derekAnimaticHtml(anim) {
     <rect x="62" y="117" width="7" height="17" class="da-desk"/>
     <rect x="202" y="117" width="7" height="17" class="da-desk"/>
     <rect x="98" y="104" width="66" height="6" rx="3" class="da-keyboard"/>
+    <ellipse cx="86" cy="111" rx="17" ry="3" class="da-spill"/>
     <g class="da-mug">
       <rect x="64" y="96" width="14" height="14" rx="3"/>
       <path d="M78 100 q8 3 0 8" fill="none"/>
@@ -656,6 +1072,8 @@ function derekAnimaticHtml(anim) {
       <path d="M8 104 q-5 8 0 16" class="da-buzz"/>
       <path d="M52 104 q5 8 0 16" class="da-buzz"/>
     </g>
+    <rect x="2" y="2" width="336" height="132" rx="8" class="da-dim"/>
+    <rect x="2" y="2" width="336" height="132" rx="8" class="da-emergency"/>
   </svg>
 </div>`;
 }
@@ -663,18 +1081,45 @@ function derekAnimaticHtml(anim) {
 // Pure state transition for one answered question. Mutates session + stats,
 // returns an event describing what Derek just did. SRS updates happen in
 // submitAnswer via updateSrs, same as every other mode.
-function juniorApplyAnswer(state, stats, q, isCorrect, selected) {
+// Pure state transition for one taught question. Mutates session + stats,
+// returns an event describing what Derek just did. teach carries the
+// explanation outcome: { correct, chosenText, correctText }. Competence
+// is driven by teaching quality: right action + right reason teaches him
+// (+0.6), right action + wrong reason barely registers (+0.1, wrong
+// lesson written), wrong action + right reason still breaks prod but the
+// principle lands (-0.4), both wrong is the full Derek (-0.8).
+function juniorApplyAnswer(state, stats, q, isCorrect, selected, teach) {
   stats.answers++;
   const chosenText = derekOptionText(q, selected);
   const event = { type: '', severity: null, line: '', narrative: '', pager: '',
-                  chosen: chosenText, subject: derekSubject(q).text };
+                  chosen: chosenText, subject: derekSubject(q).text,
+                  teachCorrect: teach ? !!teach.correct : null,
+                  lessonStatus: null, repaired: false, repeatLine: '',
+                  damageStage: juniorDamageStage(state) };
+
+  if (teach) {
+    teach.actionCorrect = isCorrect;
+    const lesson = juniorRecordLesson(state, stats, q, teach);
+    event.lessonStatus = lesson.status;
+    event.repaired = lesson.repaired;
+    event.degraded = lesson.degraded;
+    event.lessonEntry = lesson.entry;
+    event.repeatLine = juniorRepeatLine(state, q, teach, lesson);
+    state.teachTotal++;
+    stats.teachAnswers = (stats.teachAnswers || 0) + 1;
+    if (teach.correct) {
+      state.teachCorrect++;
+      stats.teachCorrect = (stats.teachCorrect || 0) + 1;
+    }
+  }
 
   if (isCorrect) {
     stats.correct++;
     state.calmStreak++;
     state.longestCalm = Math.max(state.longestCalm, state.calmStreak);
     stats.longestCalmStreak = Math.max(stats.longestCalmStreak, state.calmStreak);
-    stats.competence = Math.min(DEREK_COMPETENCE_CAP, stats.competence + 0.3);
+    const gain = !teach ? 0.3 : teach.correct ? 0.6 : 0.1;
+    stats.competence = Math.min(DEREK_COMPETENCE_CAP, stats.competence + gain);
     if (state.incident) {
       event.type = 'resolved';
       event.severity = state.incident.severity;
@@ -685,17 +1130,21 @@ function juniorApplyAnswer(state, stats, q, isCorrect, selected) {
       state.incidentsResolved++;
       stats.incidentsResolved++;
       state.daysSinceOutage = 0;   // the outage just happened; the counter restarts
+      juniorDecayDamage(state, 0.5);
     } else {
       event.type = 'correct';
       event.line = derekSeason(state, 'correct',
         pickContentLine(state, 'correct', q, chosenText));
       state.anim = 'celebrate';
       state.daysSinceOutage++;
+      if (!teach || teach.correct) juniorDecayDamage(state, 0.2);
     }
+    if (teach && !teach.correct) juniorAddDamage(state, 0.34);
   } else {
     state.calmStreak = 0;
     state.daysSinceOutage = 0;
-    stats.competence = Math.max(DEREK_COMPETENCE_FLOOR, stats.competence - 0.8);
+    const loss = !teach ? 0.8 : teach.correct ? 0.4 : 0.8;
+    stats.competence = Math.max(DEREK_COMPETENCE_FLOOR, stats.competence - loss);
     if (state.incident) {
       state.incident.severity = Math.max(1, state.incident.severity - 1);
       event.type = 'escalated';
@@ -718,8 +1167,11 @@ function juniorApplyAnswer(state, stats, q, isCorrect, selected) {
       state.anim = 'panic';
     }
     event.narrative = juniorIncidentNarrative(state, q, chosenText);
+    juniorAddDamage(state, 1.0);
+    if (teach && !teach.correct) juniorAddDamage(state, 0.34);
   }
 
+  event.damageStage = juniorDamageStage(state);
   stats.daysSinceOutage = state.daysSinceOutage;
   return event;
 }
@@ -746,14 +1198,21 @@ function ensureJuniorFixIt(q) {
   return true;
 }
 
+
 function juniorStatsText(stats) {
+  const book = juniorRunbookCounts(stats);
   return `Derek so far: ${stats.incidentsCaused} incident${stats.incidentsCaused === 1 ? '' : 's'} caused, ` +
     `${stats.incidentsResolved} resolved, longest calm streak ${stats.longestCalmStreak}, ` +
-    `competence ${Math.round(stats.competence)}% (capped, for everyone's safety).`;
+    `competence ${Math.round(stats.competence)}% (capped, for everyone's safety). ` +
+    `Runbook: ${book.total} lesson${book.total === 1 ? '' : 's'} ` +
+    `(${book.solid} solid, ${book.shaky} shaky, ${book.wrong} wrong).`;
 }
 
 // Status bar + Derek dialogue above the question. The pre-question line is
 // chosen once per question so re-renders do not reshuffle it.
+// Status bar + animatic + Derek dialogue + runbook above the question.
+// The per-question plan (belief or runbook citation) is chosen once so
+// re-renders do not reshuffle what Derek said.
 function renderJuniorPanel(keepLine) {
   const panel = document.getElementById('junior-panel');
   if (!panel) return;
@@ -763,33 +1222,46 @@ function renderJuniorPanel(keepLine) {
   }
   const state = App.junior;
   const q = App.pool[App.idx];
-  const stats = loadJuniorStats(App.current && App.current.exam && App.current.exam.code);
-  if (q && !keepLine && state.currentLineFor !== q.id) {
-    state.currentLineFor = q.id;
-    state.currentLine = juniorPreLine(state, q);
+  const code = App.current && App.current.exam && App.current.exam.code;
+  const stats = loadJuniorStats(code);
+  if (q && !keepLine && (!state.plan || state.plan.qid !== q.id)) {
+    const plan = ensureJuniorPlan(state, stats, q);
+    if (plan.citationId) saveJuniorStats(code, stats);
   }
   // Animatic state: the answer just given wins (keepLine), otherwise an
-  // open incident keeps Derek panicking and a calm shift idles.
+  // open incident keeps Derek panicking and a calm shift idles. Facility
+  // damage is cumulative and shows regardless.
   const anim = (keepLine && state.anim) ? state.anim
     : state.incident ? (state.incident.severity === 1 ? 'sev1' : 'panic')
     : 'idle';
+  const dmg = juniorDamageStage(state);
   const incidentHtml = state.incident
     ? `<span class="junior-chip junior-sev${state.incident.severity}">SEV${state.incident.severity} incident open: fix it with this one</span>`
     : '<span class="junior-chip junior-calm">No open incident</span>';
+  const book = juniorRunbookCounts(stats);
   panel.innerHTML =
     `<div class="junior-status">
        <span class="junior-chip">Days since last outage: <strong>${state.daysSinceOutage}</strong></span>
        <span class="junior-chip">Calm streak: <strong>${state.calmStreak}</strong></span>
        <span class="junior-chip">Incidents: <strong>${state.incidentsResolved}/${state.incidentsCaused}</strong> resolved</span>
+       <span class="junior-chip junior-damage junior-damage-${dmg}">Facility damage: stage ${dmg} (${DEREK_DAMAGE_LABELS[dmg]})</span>
        ${incidentHtml}
      </div>
-     ${derekAnimaticHtml(anim)}
+     ${derekAnimaticHtml(anim, dmg)}
      <div class="junior-competence">
        <span>Derek competence</span>
        <div class="junior-meter"><div class="junior-meter-fill" style="width:${Math.round(stats.competence)}%"></div></div>
        <span>${Math.round(stats.competence)}%</span>
      </div>
-     <p class="junior-line">${esc(state.currentLine)}</p>`;
+     <p class="junior-line">${esc(state.currentLine)}</p>
+     <details class="junior-runbook" ${state.runbookOpen ? 'open' : ''}>
+       <summary>Derek's runbook: ${book.total} lesson${book.total === 1 ? '' : 's'} (${book.solid} solid, ${book.shaky} shaky, ${book.wrong} wrong)</summary>
+       ${juniorRunbookHtml(stats)}
+     </details>`;
+  const details = panel.querySelector('.junior-runbook');
+  if (details) details.addEventListener('toggle', () => {
+    state.runbookOpen = details.open;
+  });
   panel.classList.remove('hidden');
 }
 
@@ -1007,7 +1479,7 @@ window.openSetup = function(examIdx) {
 function startQuizFromSession(session) {
   App.settings = Object.assign({}, session.settings);
   App.junior   = App.settings.mode === 'junior'
-    ? (session.junior || newJuniorSession(loadJuniorStats(App.current.exam.code)))
+    ? normalizeJuniorSession(session.junior, loadJuniorStats(App.current.exam.code))
     : null;
   App.answers  = Object.assign({}, session.answers);
   App.idx      = session.idx;
@@ -1023,8 +1495,12 @@ function startQuizFromSession(session) {
     return;
   }
 
-  // Advance to first unanswered question
-  while (App.idx < App.pool.length && App.answers[App.pool[App.idx] && App.pool[App.idx].id]) App.idx++;
+  // Advance to first unanswered question, but stop on a pending teach
+  // step: Derek is still waiting to hear why.
+  while (App.idx < App.pool.length && App.pool[App.idx] &&
+         App.answers[App.pool[App.idx].id] &&
+         !(App.junior && App.junior.teach &&
+           App.junior.teach.qid === App.pool[App.idx].id)) App.idx++;
 
   if (App.idx >= App.pool.length) { showResults(); return; }
 
@@ -1068,8 +1544,9 @@ function renderSetup() {
     `${stats.due} due now · ${stats.unseen} unseen · ${stats.tracked} tracked. Misses drop to box 1 and lead the next drill.`;
   document.getElementById('gate-hint').textContent = gateText(exam.exam.code);
   document.getElementById('junior-hint').textContent =
-    'Derek, your severely incompetent junior, is about to push to prod. Answer right and he does it your way. ' +
-    'Answer wrong and something breaks: you get the incident, the correction, and a fix-it question to close it out. ' +
+    'Derek, your severely incompetent junior, is about to push to prod. He states his gut instinct, you pick the move, ' +
+    'then he asks why and you pick the explanation he writes in his runbook. Teach him wrong and he will quote you later. ' +
+    'Wrong moves break prod and damage the office. ' +
     juniorStatsText(loadJuniorStats(exam.exam.code));
   document.querySelectorAll('input[name="quiz-mode"]').forEach(r => { r.onchange = renderModeOpts; });
   renderModeOpts();
@@ -1228,6 +1705,14 @@ function renderQuestion() {
   next.classList.add('hidden');
   document.getElementById('explanation').classList.add('hidden');
   submit.onclick = submitAnswer;
+
+  // Resume mid-teach: action already picked, Derek still waiting on why.
+  if (App.settings.mode === 'junior' && App.junior && App.junior.teach &&
+      App.junior.teach.qid === q.id) {
+    lockActionOptions(App.junior.teach.selected, false);
+    submit.classList.add('hidden');
+    showTeachStep(q);
+  }
 }
 
 function submitAnswer() {
@@ -1238,9 +1723,9 @@ function submitAnswer() {
   var q         = App.pool[App.idx];
   var isCorrect = sel === q.answer;
   App.answers[q.id] = { selected: sel, correct: isCorrect };
-  updateSrs(App.current && App.current.exam && App.current.exam.code, q.id, isCorrect);
 
   if (App.settings.mode === 'mock') {
+    updateSrs(App.current && App.current.exam && App.current.exam.code, q.id, isCorrect);
     // Exam conditions: record and move on. No reveal, no explanation, no
     // going back — the breakdown and misses wait on the results screen.
     if (App.settings.saveProgress) saveSession();
@@ -1251,25 +1736,107 @@ function submitAnswer() {
     return;
   }
 
-  var juniorEvent = null;
   if (App.settings.mode === 'junior' && App.junior) {
-    var jStats = loadJuniorStats(App.current.exam.code);
-    juniorEvent = juniorApplyAnswer(App.junior, jStats, q, isCorrect, sel);
-    saveJuniorStats(App.current.exam.code, jStats);
-    if (!isCorrect) ensureJuniorFixIt(q);   // next question becomes the fix-it
+    // Teaching loop: the action is picked but Derek has not shipped it
+    // yet. He asks why first, and the explanation pick decides what he
+    // writes in the runbook. SRS waits for the teach outcome.
+    var built = buildTeachOptions(q, App.current.questions, App.junior.shiftSeed);
+    App.junior.teach = {
+      qid: q.id, selected: sel, actionCorrect: isCorrect,
+      options: built.options, source: built.source,
+    };
+    App.junior.currentLine = juniorTeachPrompt(App.junior, q);
+    lockActionOptions(sel, false);
+    document.getElementById('btn-submit').classList.add('hidden');
     renderJuniorPanel(true);
+    showTeachStep(q);
+    if (App.settings.saveProgress) saveSession();
+    return;
   }
 
+  updateSrs(App.current && App.current.exam && App.current.exam.code, q.id, isCorrect);
+  finishReveal(q, sel, isCorrect, null);
+}
+
+function lockActionOptions(sel, reveal) {
+  var q = App.pool[App.idx];
   document.querySelectorAll('input[name="q-ans"]').forEach(r => {
     r.disabled = true;
     r.closest('.opt-label').classList.add('locked');
+    if (r.value === sel) r.checked = true;
   });
   document.querySelectorAll('.opt-label').forEach(label => {
-    var k = label.dataset.key;
-    if (k === q.answer)               label.classList.add('opt-correct');
-    else if (k === sel && !isCorrect) label.classList.add('opt-incorrect');
+    label.classList.toggle('opt-selected', label.dataset.key === sel);
+    if (reveal) {
+      var k = label.dataset.key;
+      if (k === q.answer) label.classList.add('opt-correct');
+      else if (k === sel && sel !== q.answer) label.classList.add('opt-incorrect');
+    }
   });
+}
 
+// Derek asks why. Lucas picks the explanation; that pick is the lesson.
+function showTeachStep(q) {
+  var teach = App.junior.teach;
+  var banner = document.getElementById('exp-banner');
+  var body   = document.getElementById('exp-body');
+  banner.className = 'teach';
+  banner.textContent = 'Teach Derek: why is that the move?';
+  body.innerHTML =
+    `<p class="junior-teach-intro">Derek has not shipped anything yet. ` +
+    `Pick the explanation he writes in the runbook. Pick wrong and he ` +
+    `learns the wrong lesson, confidently, forever.</p>` +
+    `<div class="q-options junior-teach-options">` +
+    teach.options.map((o, i) =>
+      `<label class="opt-label" data-idx="${i}">
+         <input type="radio" name="teach-ans" value="${i}" />
+         <span class="opt-text">${esc(o.text)}</span>
+       </label>`).join('') +
+    `</div>
+     <button id="btn-teach" class="btn-primary" disabled>Teach Derek →</button>`;
+  document.getElementById('explanation').classList.remove('hidden');
+  body.querySelectorAll('input[name="teach-ans"]').forEach(r =>
+    r.addEventListener('change', () => {
+      document.getElementById('btn-teach').disabled = false;
+      body.querySelectorAll('.opt-label').forEach(l => l.classList.remove('opt-selected'));
+      r.closest('.opt-label').classList.add('opt-selected');
+    })
+  );
+  document.getElementById('btn-teach').onclick = submitTeach;
+}
+
+function submitTeach() {
+  var teach = App.junior && App.junior.teach;
+  if (!teach) return;
+  var radio = document.querySelector('input[name="teach-ans"]:checked');
+  if (!radio) return;
+  var q = App.pool[App.idx];
+  var picked = teach.options[parseInt(radio.value, 10)];
+  var correctOption = teach.options.find(o => o.correct);
+  var outcome = {
+    correct: !!picked.correct,
+    chosenText: picked.text,
+    correctText: correctOption ? correctOption.text : '',
+  };
+  // SRS: both right promotes, right action + wrong reason keeps the box
+  // (due tomorrow), wrong action demotes regardless of the explanation.
+  var srsOutcome = teach.actionCorrect
+    ? (outcome.correct ? 'promote' : 'keep') : 'demote';
+  updateSrs(App.current.exam.code, q.id, srsOutcome);
+
+  var jStats = loadJuniorStats(App.current.exam.code);
+  var event = juniorApplyAnswer(App.junior, jStats, q,
+    teach.actionCorrect, teach.selected, outcome);
+  saveJuniorStats(App.current.exam.code, jStats);
+  App.junior.teach = null;
+  App.junior.currentLine = event.line;
+  if (!teach.actionCorrect) ensureJuniorFixIt(q);
+  renderJuniorPanel(true);
+  finishReveal(q, teach.selected, teach.actionCorrect, event);
+}
+
+function finishReveal(q, sel, isCorrect, juniorEvent) {
+  lockActionOptions(sel, true);
   document.getElementById('btn-submit').classList.add('hidden');
   if (App.settings.showExplain) showExplanation(q, sel, isCorrect);
   if (juniorEvent) decorateJuniorExplanation(q, isCorrect, juniorEvent);
@@ -1290,6 +1857,10 @@ function submitAnswer() {
 
 // Derek reaction + incident card layered over the normal explanation. The
 // correct answer is framed as the correction Lucas gives him.
+
+// Derek reaction + incident card + runbook card layered over the normal
+// explanation. The correct answer is framed as the correction Lucas
+// gives him; the teach outcome shows what actually got written down.
 function decorateJuniorExplanation(q, isCorrect, event) {
   var banner = document.getElementById('exp-banner');
   var body   = document.getElementById('exp-body');
@@ -1303,17 +1874,37 @@ function decorateJuniorExplanation(q, isCorrect, event) {
       <p>${esc(event.narrative)}</p>
       ${event.pager ? '<p class="junior-pager">' + esc(event.pager) + '</p>' : ''}
       <p><strong>What you should have told him:</strong> ${esc(q.answer)}. ${esc(q.options[q.answer])}</p>
-      ${(!App.settings.showExplain && q.rationale)
-        ? '<p><strong>You, explaining it slowly:</strong> ' + esc(q.rationale) + '</p>' : ''}
-      <p>Next question is the fix. Get it right to close this incident; get it wrong and it escalates.</p>
+      <p>Facility damage is now stage ${event.damageStage} (${DEREK_DAMAGE_LABELS[event.damageStage]}).
+      Next question is the fix. Get it right to close this incident; get it wrong and it escalates.</p>
     </div>`;
   } else if (event.type === 'resolved') {
     card = `<div class="junior-incident resolved">
       <strong>Incident resolved</strong>
-      <p>Derek applied the fix exactly as told: ${esc(event.chosen)}. The days-since-outage counter restarts at zero, because of course it does.</p>
+      <p>Derek applied the fix exactly as told: ${esc(event.chosen)}. The days-since-outage counter restarts at zero, because of course it does.
+      Facility damage: stage ${event.damageStage} (${DEREK_DAMAGE_LABELS[event.damageStage]}). The scars stay.</p>
     </div>`;
   }
-  if (card) body.innerHTML = card + body.innerHTML;
+
+  var teachCard = '';
+  if (event.lessonStatus) {
+    var headline = event.repaired ? 'Runbook lesson repaired'
+      : event.lessonStatus === 'solid' ? 'Lesson written: solid'
+      : event.lessonStatus === 'shaky' ? 'Lesson written: shaky'
+      : 'Lesson written: wrong';
+    var note = event.lessonStatus === 'solid'
+      ? 'Right move, right reason. Derek actually learned something. Mark the calendar.'
+      : event.lessonStatus === 'shaky'
+      ? 'Right reason, wrong move. The principle is on paper and Derek is confused, which for him is progress.'
+      : isCorrect
+      ? 'Right move, wrong reason. Derek shipped it and learned the wrong lesson. He will quote you later.'
+      : 'Wrong move, wrong reason. Derek wrote it down anyway. This will come back.';
+    teachCard = `<div class="junior-lesson-card junior-lesson-card--${event.lessonStatus}">
+      <strong>${headline}</strong>
+      <p>${esc(note)}</p>
+      <p class="junior-repeat">${esc(event.repeatLine)}</p>
+    </div>`;
+  }
+  if (card || teachCard) body.innerHTML = card + teachCard + body.innerHTML;
 }
 
 function showExplanation(q, selected, isCorrect) {
@@ -1401,6 +1992,14 @@ function showResults() {
         longestCalm: App.junior.longestCalm,
         daysSinceOutage: App.junior.daysSinceOutage,
         incidentOpen: !!App.junior.incident,
+        damageStage: juniorDamageStage(App.junior),
+        lessonsTaught: App.junior.lessonsTaught,
+        lessonsSolid: App.junior.lessonsSolid,
+        lessonsShaky: App.junior.lessonsShaky,
+        lessonsWrong: App.junior.lessonsWrong,
+        lessonsRepaired: App.junior.lessonsRepaired,
+        teachCorrect: App.junior.teachCorrect,
+        teachTotal: App.junior.teachTotal,
       } : null,
     },
     completedAt: new Date().toISOString(),
@@ -1420,8 +2019,11 @@ function showResults() {
     gateBanner.textContent =
       `Derek report: ${j.incidentsCaused} incident${j.incidentsCaused === 1 ? '' : 's'} caused, ` +
       `${j.incidentsResolved} resolved, longest calm streak ${j.longestCalm}, ` +
-      `${j.daysSinceOutage} day${j.daysSinceOutage === 1 ? '' : 's'} since last outage` +
-      (j.incident ? `, and a SEV${j.incident.severity} still open. He is your problem again tomorrow.` : '. Environment survived the shift.');
+      `${j.daysSinceOutage} day${j.daysSinceOutage === 1 ? '' : 's'} since last outage, ` +
+      `facility damage stage ${juniorDamageStage(j)} (${DEREK_DAMAGE_LABELS[juniorDamageStage(j)]}). ` +
+      `Lessons taught: ${j.lessonsTaught} (${j.lessonsSolid} solid, ${j.lessonsShaky} shaky, ${j.lessonsWrong} wrong)` +
+      (j.lessonsRepaired ? `, ${j.lessonsRepaired} bad lesson${j.lessonsRepaired === 1 ? '' : 's'} repaired` : '') +
+      (j.incident ? `. And a SEV${j.incident.severity} still open. He is your problem again tomorrow.` : '. Environment survived the shift. Mostly.');
     gateBanner.className = 'gate-banner' + (!j.incident && j.incidentsCaused === j.incidentsResolved ? ' ready' : '');
   } else if (App.settings.mode === 'mock') {
     var gate = bookingGate(App.current.exam.code);
@@ -1429,6 +2031,24 @@ function showResults() {
     gateBanner.className = 'gate-banner' + (gate.ready ? ' ready' : '');
   } else {
     gateBanner.className = 'gate-banner hidden';
+  }
+
+  var runbookEl = document.getElementById('junior-runbook-results');
+  if (runbookEl) {
+    if (App.settings.mode === 'junior') {
+      var jStats = loadJuniorStats(App.current.exam.code);
+      var book = juniorRunbookCounts(jStats);
+      runbookEl.innerHTML =
+        `<h2>Derek's runbook</h2>
+         <p class="progress-hint">${book.total} lesson${book.total === 1 ? '' : 's'} on file: ` +
+        `${book.solid} solid, ${book.shaky} shaky, ${book.wrong} wrong. ` +
+        `The wrong ones will be quoted back at you.</p>` +
+        juniorRunbookHtml(jStats, 20);
+      runbookEl.classList.remove('hidden');
+    } else {
+      runbookEl.innerHTML = '';
+      runbookEl.classList.add('hidden');
+    }
   }
 
   document.getElementById('domain-breakdown').innerHTML = Object.entries(stats)

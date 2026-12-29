@@ -897,3 +897,157 @@ h2 {
 @media (prefers-reduced-motion: reduce) {
   .derek-anim svg * { animation: none !important; }
 }
+
+/* ── Derek teaching loop: teach step, runbook, lesson cards ───── */
+#exp-banner.teach { color: var(--primary-dk); }
+.junior-teach-intro { margin: 0 0 .75rem; color: var(--text-muted); }
+.junior-teach-options { margin-bottom: .85rem; }
+.junior-lesson-card {
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: .75rem 1rem;
+  margin-bottom: 1rem;
+  background: var(--surface, #fff);
+}
+.junior-lesson-card p { margin: .4rem 0 0; }
+.junior-lesson-card--solid { border-color: var(--green-brd); background: var(--green-bg); }
+.junior-lesson-card--shaky { border-color: #F59E0B; }
+.junior-lesson-card--wrong { border-color: var(--red-brd); background: var(--red-bg); }
+.junior-repeat { font-weight: 600; }
+
+.junior-runbook { margin-top: .7rem; font-size: .85rem; }
+.junior-runbook summary {
+  cursor: pointer; font-weight: 700; color: var(--primary-dk);
+  padding: .3rem 0;
+}
+.junior-runbook-empty { color: var(--text-muted); margin: .4rem 0 0; }
+.junior-runbook-list { list-style: none; margin: .4rem 0 0; padding: 0; }
+.junior-lesson {
+  display: flex; gap: .55rem; align-items: flex-start;
+  padding: .45rem 0; border-top: 1px solid var(--border-lt);
+}
+.junior-lesson-badge {
+  flex: 0 0 auto; font-size: .68rem; font-weight: 800;
+  text-transform: uppercase; letter-spacing: .04em;
+  border: 1px solid var(--border); border-radius: 999px;
+  padding: .08rem .45rem; margin-top: .1rem;
+}
+.junior-lesson--solid .junior-lesson-badge { color: var(--green); border-color: var(--green-brd); }
+.junior-lesson--shaky .junior-lesson-badge { color: #92400E; border-color: #F59E0B; }
+.junior-lesson--wrong .junior-lesson-badge { color: var(--red); border-color: var(--red-brd); }
+.junior-lesson-body { display: flex; flex-direction: column; }
+.junior-lesson-text { color: var(--text-muted); }
+.junior-lesson-more { color: var(--text-muted); padding: .4rem 0; }
+#junior-runbook-results { margin-top: 1rem; }
+#junior-runbook-results h2 { margin-bottom: .35rem; }
+
+.junior-chip.junior-damage-1 { color: #92400E; border-color: #F59E0B; }
+.junior-chip.junior-damage-2 { color: #9A3412; border-color: #EA580C; font-weight: 700; }
+.junior-chip.junior-damage-3,
+.junior-chip.junior-damage-4 { color: var(--red); border-color: var(--red); font-weight: 800; }
+
+/* ── Derek animatic: cumulative facility damage ───────────────── */
+/* Stage layers stack: 1 scuffed, 2 smoking, 3 on fire, 4 dire.
+   Damage shows regardless of Derek's reaction state. */
+.da-wall { fill: var(--primary-lt); opacity: .45; }
+.da-sign-board { fill: #fff; stroke: var(--border); stroke-width: 1.5; }
+.da-sign-text { font-size: 8px; font-weight: 800; fill: var(--text-muted); letter-spacing: .06em; }
+.da-sign { transform-origin: 55px 29px; transition: transform .5s; }
+.da-light-cord { stroke: var(--text-muted); stroke-width: 2; }
+.da-light-shade { fill: #4C3480; }
+.da-bulb { fill: #FDE68A; }
+.da-stickies, .da-cables, .da-spill, .da-smoke, .da-fire,
+.da-sprinkler, .da-coworker, .da-boss { display: none; }
+.da-sticky-a { fill: #FDE68A; } .da-sticky-b { fill: #FBCFE8; } .da-sticky-c { fill: #BBF7D0; }
+.da-cables { fill: none; stroke: #1E1333; stroke-width: 2.4; stroke-linecap: round; opacity: .55; }
+.da-spill { fill: #92400E; opacity: .5; }
+.da-smoke-wisp { fill: none; stroke: #9CA3AF; stroke-width: 4; stroke-linecap: round; opacity: .75; }
+.da-flame-outer { fill: #F97316; }
+.da-flame-inner { fill: #FDE68A; }
+.da-flame { transform-origin: 295px 104px; }
+.da-sprinkler-pipe { stroke: #6B7280; stroke-width: 4; stroke-linecap: round; }
+.da-drops { stroke: #38BDF8; stroke-width: 2.4; stroke-linecap: round; }
+.da-coworker-head { fill: #C4B5FD; }
+.da-coworker-body { fill: none; stroke: #8B6FC7; stroke-width: 5; stroke-linecap: round; }
+.da-motion { stroke: var(--text-muted); stroke-width: 2.4; stroke-linecap: round; opacity: .7; }
+.da-boss-head { fill: #4B5563; }
+.da-boss-body { fill: #374151; }
+.da-boss-arms { stroke: #1F2937; stroke-width: 6; stroke-linecap: round; }
+.da-dim { fill: #111827; opacity: 0; pointer-events: none; transition: opacity .6s; }
+.da-emergency { fill: var(--red); opacity: 0; pointer-events: none; transition: opacity .6s; }
+
+/* Stage 1: one rack unit red, warning beacon, coffee spilled, mug tipped */
+.derek-damage-1 .da-unit-4, .derek-damage-2 .da-unit-4,
+.derek-damage-3 .da-unit-4, .derek-damage-4 .da-unit-4 { fill: #7F1D1D; }
+.derek-damage-1 .da-light-4, .derek-damage-2 .da-light-4,
+.derek-damage-3 .da-light-4, .derek-damage-4 .da-light-4 { fill: #F87171; }
+.derek-damage-1 .da-beacon, .derek-damage-2 .da-beacon {
+  opacity: 1; animation: da-beacon .9s steps(2, start) infinite;
+}
+.derek-damage-1 .da-spill, .derek-damage-2 .da-spill,
+.derek-damage-3 .da-spill, .derek-damage-4 .da-spill { display: block; }
+.derek-damage-1 .da-mug, .derek-damage-2 .da-mug,
+.derek-damage-3 .da-mug, .derek-damage-4 .da-mug {
+  transform-origin: 71px 110px; transform: rotate(78deg) translate(2px, 3px);
+}
+
+/* Stage 2: smoke, flickering overhead light, sticky notes, cables, sign tilts */
+.derek-damage-2 .da-unit-3, .derek-damage-3 .da-unit-3,
+.derek-damage-4 .da-unit-3 { fill: #7F1D1D; }
+.derek-damage-2 .da-light-3, .derek-damage-3 .da-light-3,
+.derek-damage-4 .da-light-3 { fill: #F87171; }
+.derek-damage-2 .da-smoke, .derek-damage-3 .da-smoke,
+.derek-damage-4 .da-smoke { display: block; }
+.derek-damage-2 .da-smoke-wisp, .derek-damage-3 .da-smoke-wisp,
+.derek-damage-4 .da-smoke-wisp { animation: da-smoke 2.4s ease-in-out infinite alternate; }
+.derek-damage-2 .da-smoke-2, .derek-damage-3 .da-smoke-2,
+.derek-damage-4 .da-smoke-2 { animation-delay: 1.1s; }
+.derek-damage-2 .da-bulb, .derek-damage-3 .da-bulb {
+  animation: da-flicker .7s steps(1) infinite;
+}
+.derek-damage-2 .da-stickies, .derek-damage-3 .da-stickies,
+.derek-damage-4 .da-stickies,
+.derek-damage-2 .da-cables, .derek-damage-3 .da-cables,
+.derek-damage-4 .da-cables { display: block; }
+.derek-damage-2 .da-sign, .derek-damage-3 .da-sign { transform: rotate(-7deg); }
+
+/* Stage 3: rack fire, sprinkler dripping, coworker fleeing, beacon constant */
+.derek-damage-3 .da-unit-2, .derek-damage-4 .da-unit-2 { fill: #7F1D1D; }
+.derek-damage-3 .da-light-2, .derek-damage-4 .da-light-2 { fill: #F87171; }
+.derek-damage-3 .da-fire, .derek-damage-4 .da-fire { display: block; }
+.derek-damage-3 .da-flame, .derek-damage-4 .da-flame {
+  animation: da-flame .32s ease-in-out infinite alternate;
+}
+.derek-damage-3 .da-sprinkler, .derek-damage-4 .da-sprinkler { display: block; }
+.derek-damage-3 .da-drops, .derek-damage-4 .da-drops {
+  animation: da-drip .55s linear infinite;
+}
+.derek-damage-3 .da-drops-2, .derek-damage-4 .da-drops-2 { animation-delay: .27s; }
+.derek-damage-3 .da-coworker, .derek-damage-4 .da-coworker {
+  display: block; animation: da-flee 1.1s ease-in-out infinite alternate;
+}
+.derek-damage-3 .da-beacon, .derek-damage-4 .da-beacon {
+  fill: var(--red); opacity: 1; animation: da-beacon .45s steps(2, start) infinite;
+}
+.derek-damage-3 .da-emergency { opacity: .07; }
+
+/* Stage 4: bigger fire, lights out, emergency red, boss watching, sign down */
+.derek-damage-4 .da-unit-1 { fill: #7F1D1D; }
+.derek-damage-4 .da-light-1 { fill: #F87171; }
+.derek-damage-4 .da-flame { animation-name: da-flame-big; }
+.derek-damage-4 .da-bulb { fill: #6B7280; animation: none; }
+.derek-damage-4 .da-boss { display: block; }
+.derek-damage-4 .da-sign { transform: translate(-4px, 78px) rotate(24deg); }
+.derek-damage-4 .da-dim { opacity: .34; }
+.derek-damage-4 .da-emergency { opacity: .16; }
+
+@keyframes da-smoke { from { opacity: .35; transform: translateY(2px); } to { opacity: .85; transform: translateY(-3px); } }
+@keyframes da-flicker { 0%, 62%, 78%, 100% { opacity: 1; } 70%, 86% { opacity: .15; } }
+@keyframes da-flame { from { transform: scaleY(.86) skewX(-2deg); } to { transform: scaleY(1.08) skewX(2deg); } }
+@keyframes da-drip { from { transform: translateY(0); opacity: 1; } to { transform: translateY(9px); opacity: .25; } }
+@keyframes da-flame-big { from { transform: scale(1.45) scaleY(.86) skewX(-2deg); } to { transform: scale(1.45) scaleY(1.08) skewX(2deg); } }
+@keyframes da-flee { from { transform: translateX(0); } to { transform: translateX(-7px); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .derek-anim svg * { animation: none !important; transition: none !important; }
+}
