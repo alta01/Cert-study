@@ -793,3 +793,107 @@ h2 {
     transition-duration: .01ms !important;
   }
 }
+
+/* ── Derek animatic (inline SVG, state classes from app.js) ───── */
+.derek-anim { max-width: 360px; margin: .35rem auto .15rem; }
+.derek-anim svg { width: 100%; height: auto; display: block; }
+.derek-anim svg * { transform-box: view-box; }
+.da-floor { stroke: var(--border); stroke-width: 2; }
+.da-rack-frame { fill: #241640; }
+.da-rack-unit { fill: #37245E; }
+.da-slot { stroke: #5B4396; stroke-width: 3; stroke-linecap: round; }
+.da-light { fill: #4ADE80; animation: da-blink 1.7s ease-in-out infinite alternate; }
+.da-light-2 { animation-delay: .45s; }
+.da-light-3 { animation-delay: .9s; }
+.da-light-4 { animation-delay: 1.3s; }
+.da-beacon { fill: #F59E0B; opacity: .3; }
+.da-monitor-frame { fill: #1E1333; }
+.da-screen { fill: #0E2A1C; transition: fill .25s; }
+.da-code rect { fill: #4ADE80; opacity: .85; }
+.da-screen-error { display: none; stroke: #F87171; stroke-width: 6; stroke-linecap: round; }
+.da-screen-check { display: none; fill: none; stroke: #4ADE80; stroke-width: 7; stroke-linecap: round; stroke-linejoin: round; }
+.da-desk { fill: #8B6FC7; }
+.da-keyboard { fill: #4C3480; }
+.da-mug rect { fill: #F59E0B; }
+.da-mug path { stroke: #F59E0B; stroke-width: 3; }
+.da-hoodie { fill: var(--primary); }
+.da-arm-path { fill: none; stroke: var(--primary-dk); stroke-width: 11; stroke-linecap: round; }
+.da-hand { fill: #F2C49B; }
+.da-head { fill: #F2C49B; }
+.da-hair { fill: #3B2A20; }
+.da-eye { fill: #1E1333; }
+.da-eye-white { fill: #fff; }
+.da-lid { stroke: #1E1333; stroke-width: 2.6; stroke-linecap: round; }
+.da-mouth { fill: none; stroke: #1E1333; stroke-width: 2.6; stroke-linecap: round; }
+.da-mouth-open { fill: #7C2D12; }
+.da-face { display: none; }
+.da-sweat { fill: #38BDF8; opacity: 0; }
+.da-pager { opacity: 0; }
+.da-pager-body { fill: #1E1333; }
+.da-pager-screen { fill: #F87171; }
+.da-pager-btn { fill: #F59E0B; }
+.da-buzz { fill: none; stroke: var(--red); stroke-width: 2.6; stroke-linecap: round; }
+
+.derek-anim--idle .da-face-idle,
+.derek-anim--celebrate .da-face-smug,
+.derek-anim--resolved .da-face-smug,
+.derek-anim--panic .da-face-panic,
+.derek-anim--sev1 .da-face-panic { display: block; }
+
+.derek-anim--idle .da-derek { animation: da-bob 2.6s ease-in-out infinite; }
+.derek-anim--idle .da-arm-l { transform-origin: 82px 88px; animation: da-type .38s ease-in-out infinite alternate; }
+.derek-anim--idle .da-arm-r { transform-origin: 118px 88px; animation: da-type .38s ease-in-out infinite alternate-reverse; }
+
+.derek-anim--celebrate .da-derek,
+.derek-anim--resolved .da-derek { animation: da-celebrate .55s ease-in-out infinite alternate; }
+.derek-anim--resolved .da-derek { animation-duration: .85s; }
+.derek-anim--celebrate .da-arm-l,
+.derek-anim--resolved .da-arm-l { transform-origin: 82px 88px; transform: rotate(148deg); }
+.derek-anim--celebrate .da-arm-r,
+.derek-anim--resolved .da-arm-r { transform-origin: 118px 88px; transform: rotate(-148deg); }
+.derek-anim--celebrate .da-screen-check,
+.derek-anim--resolved .da-screen-check { display: block; }
+.derek-anim--celebrate .da-code,
+.derek-anim--resolved .da-code { display: none; }
+
+.derek-anim--panic .da-derek,
+.derek-anim--sev1 .da-derek { animation: da-panic .28s ease-in-out infinite alternate; }
+.derek-anim--panic .da-arm-l,
+.derek-anim--sev1 .da-arm-l { transform-origin: 82px 88px; animation: da-wave-l .3s ease-in-out infinite alternate; }
+.derek-anim--panic .da-arm-r,
+.derek-anim--sev1 .da-arm-r { transform-origin: 118px 88px; animation: da-wave-r .3s ease-in-out infinite alternate-reverse; }
+.derek-anim--panic .da-light,
+.derek-anim--sev1 .da-light { fill: #F87171; animation-duration: .42s; }
+.derek-anim--panic .da-beacon,
+.derek-anim--sev1 .da-beacon { fill: var(--red); animation: da-beacon .5s steps(2, start) infinite; }
+.derek-anim--panic .da-screen,
+.derek-anim--sev1 .da-screen { fill: #3A0D12; }
+.derek-anim--panic .da-code,
+.derek-anim--sev1 .da-code { display: none; }
+.derek-anim--panic .da-screen-error,
+.derek-anim--sev1 .da-screen-error { display: block; }
+.derek-anim--panic .da-monitor,
+.derek-anim--sev1 .da-monitor { animation: da-glitch .34s steps(3) infinite; }
+.derek-anim--panic .da-sweat,
+.derek-anim--sev1 .da-sweat { animation: da-sweat .8s ease-in infinite; }
+.derek-anim--panic .da-sweat-2,
+.derek-anim--sev1 .da-sweat-2 { animation-delay: .4s; }
+
+.derek-anim--sev1 .da-pager { opacity: 1; animation: da-buzz .16s linear infinite; }
+.derek-anim--sev1 .da-light { animation-duration: .26s; }
+
+@keyframes da-blink { from { opacity: .35; } to { opacity: 1; } }
+@keyframes da-bob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-2px); } }
+@keyframes da-type { from { transform: rotate(-4deg); } to { transform: rotate(5deg); } }
+@keyframes da-celebrate { from { transform: translateY(0); } to { transform: translateY(-7px); } }
+@keyframes da-panic { from { transform: translateX(-2.5px) rotate(-1.2deg); } to { transform: translateX(2.5px) rotate(1.2deg); } }
+@keyframes da-wave-l { from { transform: rotate(128deg); } to { transform: rotate(162deg); } }
+@keyframes da-wave-r { from { transform: rotate(-128deg); } to { transform: rotate(-162deg); } }
+@keyframes da-beacon { 0% { opacity: 1; } 50% { opacity: .15; } 100% { opacity: 1; } }
+@keyframes da-glitch { 0% { transform: translate(0, 0); } 33% { transform: translate(-2px, 1px); } 66% { transform: translate(2px, -1px); } 100% { transform: translate(0, 0); } }
+@keyframes da-sweat { 0% { opacity: 0; transform: translateY(0); } 30% { opacity: 1; } 100% { opacity: 0; transform: translateY(16px); } }
+@keyframes da-buzz { 0% { transform: translate(0, 0) rotate(0deg); } 25% { transform: translate(1.6px, -1px) rotate(2deg); } 50% { transform: translate(-1.6px, 1px) rotate(-2deg); } 75% { transform: translate(1.6px, 1px) rotate(2deg); } 100% { transform: translate(0, 0) rotate(0deg); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .derek-anim svg * { animation: none !important; }
+}

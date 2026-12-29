@@ -414,6 +414,7 @@ function newJuniorSession(stats) {
     incidentsCaused: 0, incidentsResolved: 0,
     incident: null,               // { severity: 3|2|1, domain, domainName, openedBy }
     lastLines: {},                // pool name -> last index, avoids immediate repeats
+    anim: 'idle',                 // animatic state: idle|celebrate|panic|sev1|resolved
     currentLineFor: null, currentLine: '',
   };
 }
@@ -430,17 +431,243 @@ function pickDerekLine(state, kind) {
   return pool[idx];
 }
 
-function juniorIncidentNarrative(state, q) {
+// ── Content-tied Derek narration ───────────────────────────────
+// Derek narrates the actual question: what he is about to do (from the
+// bank's topic, falling back to the domain name), then what he did with
+// the option Lucas picked. Bank stems/options are quoted, never rewritten;
+// em dashes are swapped for commas so dialogue stays dash-free.
+function derekClean(text) {
+  return String(text == null ? '' : text)
+    .replace(/\s+/g, ' ')
+    .replace(/\s*[—–]\s*/g, ', ')
+    .trim();
+}
+
+// What this question is about, in Derek's words. SC-500 topics look like
+// "PIM — eligible vs active assignments"; render as "PIM: eligible vs...".
+function derekSubject(q) {
+  if (q && q.topic) {
+    const parts = String(q.topic).split(/\s*[—–]\s*/);
+    const text = parts.length > 1
+      ? derekClean(parts[0]) + ': ' + derekClean(parts.slice(1).join(', '))
+      : derekClean(q.topic);
+    return { text, specific: true };
+  }
+  return {
+    text: derekClean((q && q.domainName) || ('Domain ' + (q && q.domain))),
+    specific: false,
+  };
+}
+
+// The option Lucas picked is what Derek actually does. Quote it tightly:
+// full text when short, first clause when the bank writes paragraphs.
+function derekOptionText(q, key) {
+  let t = derekClean(q && q.options && q.options[key]);
+  if (t.length > 140) {
+    const cut = t.slice(0, 140);
+    const idx = Math.max(cut.lastIndexOf('; '), cut.lastIndexOf(', and '),
+                         cut.lastIndexOf('. '));
+    t = (idx > 70 ? cut.slice(0, idx) : cut.slice(0, cut.lastIndexOf(' '))) + '…';
+  }
+  return t.replace(/\.$/, '');
+}
+
+const DEREK_CONTENT_LINES = {
+  pre: [
+    'Derek: "Okay, {subject}. I have a plan, it is already typed up, and it is beautiful. Sanity-check it before I ship it. By sanity-check I mean agree with me."',
+    'Derek: "Quick one on {subject}. I know exactly what I am doing here, which is why I am asking you to confirm it in writing."',
+    'Derek: "I am about to make a change involving {subject}. It worked in my head. Confirm the approach and I will push it everywhere at once."',
+    'Derek: "{subject}. I read half a doc page and I am now the team expert. Tell me my approach is right so we can move on with our lives."',
+    'Derek: "Before I touch {subject} in prod: my plan is ready, my confidence is total, my rollback plan is a vibe. Anything to add?"',
+    'Derek: "Sanity check on {subject}. I already told the channel it is handled, so ideally your answer keeps me honest."',
+    'Derek: "Here is the situation with {subject}. I have a strong opinion and a deploy window. One of those is about to win."',
+  ],
+  fixit: [
+    'Derek: "Still on fire over here. My fix involves {subject}. Tell me the right move and I will type it exactly, heroically."',
+    'Derek: "The incident bridge wants a plan. Mine is about {subject} and it is flawless, pending your approval. Approve fast."',
+    'Derek: "Okay, {subject}. This is how we un-break it, probably. Confirm before I touch anything else."',
+    'Derek: "Graphs are still red. I am looking at {subject} for the fix. Point me at the right option and watch me work."',
+    'Derek: "Forty people on the bridge and all of them are looking at me. {subject}: what is the move? Make me look calm."',
+  ],
+  correct: [
+    'Derek: "Done. I went with this: {chosen}. All green. Another flawless Derek deployment, with a small assist from you."',
+    'Derek: "Shipped it: {chosen}. Nothing exploded. I will mention your contribution in the recap. Briefly."',
+    'Derek: "Applied exactly that: {chosen}. Prod is fine, Derek remains undefeated, the asterisk is tiny."',
+    'Derek: "That worked: {chosen}. See? My plan, your confirmation, our triumph. Mostly mine, statistically."',
+    'Derek: "Deployed: {chosen}. No alarms, no drama. I am putting this at the top of my self-review."',
+  ],
+  resolved: [
+    'Derek: "Fixed. I did what you told me: {chosen}. Incident closed. The typing was mine, and typing is where the magic happens."',
+    'Derek: "Green again. The fix was this: {chosen}. Postmortem title: Derek saves the day he may or may not have ruined."',
+    'Derek: "Restored. The fix: {chosen}. I only panicked for most of it, and panicking is just caring loudly."',
+    'Derek: "Incident closed. I applied {chosen} exactly as instructed. Your words, my keyboard, our triumph."',
+  ],
+  wrong: [
+    'Derek: "So I did the thing: {chosen}. It is down now. I would like to remind everyone that you approved this."',
+    'Derek: "Update: I shipped this: {chosen}. The dashboards are red. In my defense, the button was right there."',
+    'Derek: "I applied this: {chosen}. To prod. And also to the other prod. Efficiency is not a crime, but apparently this is."',
+    'Derek: "Good news: I did exactly what we said. This: {chosen}. Bad news: it broke. If the outcome is bad, the instructions were bad."',
+    'Derek: "It worked for about nine seconds after I did this: {chosen}. I am counting that as a successful deployment with a short lifespan."',
+  ],
+  escalate: [
+    'Derek: "I tried the fix: {chosen}. That made it worse. Your fix, for the record. I just typed it beautifully."',
+    'Derek: "Update: I applied this: {chosen}. The fix now needs a fix. I am as shocked as anyone, which is to say not at all."',
+    'Derek: "I did this: {chosen}. More alarms. At some point this becomes a monitoring problem, not a Derek problem."',
+    'Derek: "Scope update: this did not help: {chosen}. And and it is not just the one service anymore. I prefer to think of it as reach."',
+  ],
+};
+
+function pickContentLine(state, kind, q, chosenText) {
+  const pool = DEREK_CONTENT_LINES[kind] || [];
+  if (!pool.length) return '';
+  const key = 'content-' + kind;
+  let idx = Math.floor(Math.random() * pool.length);
+  if (pool.length > 1 && state && state.lastLines[key] === idx) {
+    idx = (idx + 1 + Math.floor(Math.random() * (pool.length - 1))) % pool.length;
+  }
+  if (state) state.lastLines[key] = idx;
+  return pool[idx]
+    .replace('{subject}', derekSubject(q).text)
+    .replace('{chosen}', chosenText || '');
+}
+
+// Generic flavor as seasoning: sometimes Derek adds a second smug sentence.
+function derekSeason(state, kind, line) {
+  if (!line || Math.random() > 0.4) return line;
+  const generic = pickDerekLine(state, kind)
+    .replace(/^Derek: "/, '').replace(/"$/, '');
+  if (!generic) return line;
+  const words = generic.toLowerCase().split(/\W+/).filter(Boolean);
+  for (let i = 0; i + 4 <= words.length; i++) {
+    if (line.toLowerCase().includes(words.slice(i, i + 4).join(' '))) return line;
+  }
+  return line.replace(/"$/, ' ' + generic + '"');
+}
+
+function juniorPreLine(state, q) {
+  return pickContentLine(state, state && state.incident ? 'fixit' : 'pre', q, '');
+}
+
+function juniorIncidentNarrative(state, q, chosenText) {
   const domain = q.domainName || ('Domain ' + q.domain);
-  return pickDerekLine(state, 'incident').replace('{domain}', domain);
+  const flavor = pickDerekLine(state, 'incident').replace('{domain}', domain);
+  return 'Derek shipped "' + chosenText + '" for ' + derekSubject(q).text +
+    ', straight to prod, no staging, no rollback. ' + flavor;
+}
+
+// ── Derek animatic ─────────────────────────────────────────────
+// A little inline-SVG scene: Derek at his terminal, server rack beside
+// him. Pure CSS animation keyed off the container state class; no assets,
+// nothing blocks the question flow. States: idle (typing, green rack),
+// celebrate (smug, arms up), panic (red rack, glitching screen, sweat),
+// sev1 (panic plus the pager buzzing), resolved (relieved, green again).
+const DEREK_ANIM_LABELS = {
+  idle: 'Derek typing at his terminal, rack lights green',
+  celebrate: 'Derek celebrating and taking credit',
+  panic: 'Derek panicking, rack lights red, screen glitching',
+  sev1: 'SEV1: Derek panicking while the pager buzzes',
+  resolved: 'Derek relieved, rack lights green again',
+};
+
+function derekAnimaticHtml(anim) {
+  const state = DEREK_ANIM_LABELS[anim] ? anim : 'idle';
+  return `<div class="derek-anim derek-anim--${state}" role="img" aria-label="${esc(DEREK_ANIM_LABELS[state])}">
+  <svg viewBox="0 0 340 150" aria-hidden="true" focusable="false">
+    <line x1="8" y1="134" x2="332" y2="134" class="da-floor"/>
+    <g class="da-rack">
+      <circle cx="295" cy="11" r="6" class="da-beacon"/>
+      <rect x="288" y="16" width="14" height="5" class="da-rack-frame"/>
+      <rect x="266" y="21" width="58" height="113" rx="6" class="da-rack-frame"/>
+      <rect x="274" y="29" width="42" height="19" rx="3" class="da-rack-unit"/>
+      <rect x="274" y="54" width="42" height="19" rx="3" class="da-rack-unit"/>
+      <rect x="274" y="79" width="42" height="19" rx="3" class="da-rack-unit"/>
+      <rect x="274" y="104" width="42" height="19" rx="3" class="da-rack-unit"/>
+      <circle cx="281" cy="38" r="3" class="da-light da-light-1"/>
+      <circle cx="281" cy="63" r="3" class="da-light da-light-2"/>
+      <circle cx="281" cy="88" r="3" class="da-light da-light-3"/>
+      <circle cx="281" cy="113" r="3" class="da-light da-light-4"/>
+      <line x1="290" y1="38" x2="310" y2="38" class="da-slot"/>
+      <line x1="290" y1="63" x2="310" y2="63" class="da-slot"/>
+      <line x1="290" y1="88" x2="310" y2="88" class="da-slot"/>
+      <line x1="290" y1="113" x2="310" y2="113" class="da-slot"/>
+    </g>
+    <g class="da-monitor">
+      <rect x="132" y="48" width="78" height="54" rx="5" class="da-monitor-frame"/>
+      <rect x="138" y="54" width="66" height="42" rx="3" class="da-screen"/>
+      <g class="da-code">
+        <rect x="144" y="61" width="34" height="4" rx="2"/>
+        <rect x="150" y="69" width="44" height="4" rx="2"/>
+        <rect x="144" y="77" width="26" height="4" rx="2"/>
+        <rect x="150" y="85" width="38" height="4" rx="2"/>
+      </g>
+      <g class="da-screen-error">
+        <line x1="158" y1="62" x2="184" y2="88"/>
+        <line x1="184" y1="62" x2="158" y2="88"/>
+      </g>
+      <path d="M156 76 L167 87 L188 63" class="da-screen-check"/>
+      <rect x="163" y="102" width="16" height="8" class="da-monitor-frame"/>
+    </g>
+    <rect x="52" y="110" width="168" height="7" rx="3" class="da-desk"/>
+    <rect x="62" y="117" width="7" height="17" class="da-desk"/>
+    <rect x="202" y="117" width="7" height="17" class="da-desk"/>
+    <rect x="98" y="104" width="66" height="6" rx="3" class="da-keyboard"/>
+    <g class="da-mug">
+      <rect x="64" y="96" width="14" height="14" rx="3"/>
+      <path d="M78 100 q8 3 0 8" fill="none"/>
+    </g>
+    <g class="da-derek">
+      <rect x="76" y="80" width="48" height="34" rx="14" class="da-hoodie"/>
+      <g class="da-arm da-arm-l">
+        <path d="M82 88 Q66 102 94 107" class="da-arm-path"/>
+        <circle cx="95" cy="107" r="5" class="da-hand"/>
+      </g>
+      <g class="da-arm da-arm-r">
+        <path d="M118 88 Q132 100 122 107" class="da-arm-path"/>
+        <circle cx="121" cy="107" r="5" class="da-hand"/>
+      </g>
+      <circle cx="100" cy="54" r="25" class="da-head"/>
+      <path d="M75 52 Q76 28 100 28 Q124 28 125 52 Q114 40 100 41 Q86 40 75 52Z" class="da-hair"/>
+      <g class="da-face da-face-idle">
+        <circle cx="91" cy="55" r="2.6" class="da-eye"/>
+        <circle cx="109" cy="55" r="2.6" class="da-eye"/>
+        <path d="M92 67 Q100 72 108 67" class="da-mouth"/>
+      </g>
+      <g class="da-face da-face-smug">
+        <path d="M86 54 L96 56" class="da-lid"/>
+        <path d="M104 56 L114 54" class="da-lid"/>
+        <path d="M92 68 Q103 71 111 63" class="da-mouth"/>
+      </g>
+      <g class="da-face da-face-panic">
+        <circle cx="91" cy="54" r="5.5" class="da-eye-white"/>
+        <circle cx="109" cy="54" r="5.5" class="da-eye-white"/>
+        <circle cx="91" cy="55" r="2.2" class="da-eye"/>
+        <circle cx="109" cy="55" r="2.2" class="da-eye"/>
+        <path d="M85 45 L96 49" class="da-lid"/>
+        <path d="M115 45 L104 49" class="da-lid"/>
+        <ellipse cx="100" cy="69" rx="5" ry="7" class="da-mouth-open"/>
+      </g>
+      <path d="M70 44 q5 8 0 12 q-5 -4 0 -12" class="da-sweat da-sweat-1"/>
+      <path d="M131 40 q5 8 0 12 q-5 -4 0 -12" class="da-sweat da-sweat-2"/>
+    </g>
+    <g class="da-pager">
+      <rect x="14" y="108" width="32" height="22" rx="5" class="da-pager-body"/>
+      <rect x="19" y="113" width="15" height="8" rx="2" class="da-pager-screen"/>
+      <circle cx="40" cy="117" r="2.6" class="da-pager-btn"/>
+      <path d="M8 104 q-5 8 0 16" class="da-buzz"/>
+      <path d="M52 104 q5 8 0 16" class="da-buzz"/>
+    </g>
+  </svg>
+</div>`;
 }
 
 // Pure state transition for one answered question. Mutates session + stats,
 // returns an event describing what Derek just did. SRS updates happen in
 // submitAnswer via updateSrs, same as every other mode.
-function juniorApplyAnswer(state, stats, q, isCorrect) {
+function juniorApplyAnswer(state, stats, q, isCorrect, selected) {
   stats.answers++;
-  const event = { type: '', severity: null, line: '', narrative: '', pager: '' };
+  const chosenText = derekOptionText(q, selected);
+  const event = { type: '', severity: null, line: '', narrative: '', pager: '',
+                  chosen: chosenText, subject: derekSubject(q).text };
 
   if (isCorrect) {
     stats.correct++;
@@ -451,14 +678,18 @@ function juniorApplyAnswer(state, stats, q, isCorrect) {
     if (state.incident) {
       event.type = 'resolved';
       event.severity = state.incident.severity;
-      event.line = pickDerekLine(state, 'resolved');
+      event.line = derekSeason(state, 'resolved',
+        pickContentLine(state, 'resolved', q, chosenText));
+      state.anim = 'resolved';
       state.incident = null;
       state.incidentsResolved++;
       stats.incidentsResolved++;
       state.daysSinceOutage = 0;   // the outage just happened; the counter restarts
     } else {
       event.type = 'correct';
-      event.line = pickDerekLine(state, 'correct');
+      event.line = derekSeason(state, 'correct',
+        pickContentLine(state, 'correct', q, chosenText));
+      state.anim = 'celebrate';
       state.daysSinceOutage++;
     }
   } else {
@@ -469,7 +700,9 @@ function juniorApplyAnswer(state, stats, q, isCorrect) {
       state.incident.severity = Math.max(1, state.incident.severity - 1);
       event.type = 'escalated';
       event.severity = state.incident.severity;
-      event.line = pickDerekLine(state, 'escalate');
+      event.line = derekSeason(state, 'escalate',
+        pickContentLine(state, 'escalate', q, chosenText));
+      state.anim = event.severity === 1 ? 'sev1' : 'panic';
       if (event.severity === 1) event.pager = pickDerekLine(state, 'sev1');
     } else {
       state.incident = {
@@ -480,9 +713,11 @@ function juniorApplyAnswer(state, stats, q, isCorrect) {
       stats.incidentsCaused++;
       event.type = 'opened';
       event.severity = 3;
-      event.line = pickDerekLine(state, 'wrong');
+      event.line = derekSeason(state, 'wrong',
+        pickContentLine(state, 'wrong', q, chosenText));
+      state.anim = 'panic';
     }
-    event.narrative = juniorIncidentNarrative(state, q);
+    event.narrative = juniorIncidentNarrative(state, q, chosenText);
   }
 
   stats.daysSinceOutage = state.daysSinceOutage;
@@ -531,8 +766,13 @@ function renderJuniorPanel(keepLine) {
   const stats = loadJuniorStats(App.current && App.current.exam && App.current.exam.code);
   if (q && !keepLine && state.currentLineFor !== q.id) {
     state.currentLineFor = q.id;
-    state.currentLine = pickDerekLine(state, state.incident ? 'fixit' : 'pre');
+    state.currentLine = juniorPreLine(state, q);
   }
+  // Animatic state: the answer just given wins (keepLine), otherwise an
+  // open incident keeps Derek panicking and a calm shift idles.
+  const anim = (keepLine && state.anim) ? state.anim
+    : state.incident ? (state.incident.severity === 1 ? 'sev1' : 'panic')
+    : 'idle';
   const incidentHtml = state.incident
     ? `<span class="junior-chip junior-sev${state.incident.severity}">SEV${state.incident.severity} incident open: fix it with this one</span>`
     : '<span class="junior-chip junior-calm">No open incident</span>';
@@ -543,6 +783,7 @@ function renderJuniorPanel(keepLine) {
        <span class="junior-chip">Incidents: <strong>${state.incidentsResolved}/${state.incidentsCaused}</strong> resolved</span>
        ${incidentHtml}
      </div>
+     ${derekAnimaticHtml(anim)}
      <div class="junior-competence">
        <span>Derek competence</span>
        <div class="junior-meter"><div class="junior-meter-fill" style="width:${Math.round(stats.competence)}%"></div></div>
@@ -1013,7 +1254,7 @@ function submitAnswer() {
   var juniorEvent = null;
   if (App.settings.mode === 'junior' && App.junior) {
     var jStats = loadJuniorStats(App.current.exam.code);
-    juniorEvent = juniorApplyAnswer(App.junior, jStats, q, isCorrect);
+    juniorEvent = juniorApplyAnswer(App.junior, jStats, q, isCorrect, sel);
     saveJuniorStats(App.current.exam.code, jStats);
     if (!isCorrect) ensureJuniorFixIt(q);   // next question becomes the fix-it
     renderJuniorPanel(true);
@@ -1062,12 +1303,14 @@ function decorateJuniorExplanation(q, isCorrect, event) {
       <p>${esc(event.narrative)}</p>
       ${event.pager ? '<p class="junior-pager">' + esc(event.pager) + '</p>' : ''}
       <p><strong>What you should have told him:</strong> ${esc(q.answer)}. ${esc(q.options[q.answer])}</p>
+      ${(!App.settings.showExplain && q.rationale)
+        ? '<p><strong>You, explaining it slowly:</strong> ' + esc(q.rationale) + '</p>' : ''}
       <p>Next question is the fix. Get it right to close this incident; get it wrong and it escalates.</p>
     </div>`;
   } else if (event.type === 'resolved') {
     card = `<div class="junior-incident resolved">
       <strong>Incident resolved</strong>
-      <p>Derek applied the fix exactly as told. The days-since-outage counter restarts at zero, because of course it does.</p>
+      <p>Derek applied the fix exactly as told: ${esc(event.chosen)}. The days-since-outage counter restarts at zero, because of course it does.</p>
     </div>`;
   }
   if (card) body.innerHTML = card + body.innerHTML;
